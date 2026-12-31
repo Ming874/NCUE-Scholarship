@@ -9,7 +9,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { supabase } from "@/lib/supabase/client";
 import { Loader2, Sparkles, Mail, BellRing } from 'lucide-react';
 import Toast from '@/components/ui/Toast';
-import logo from "@/app/assets/logo.png";
+import logo from "@/app/assets/ncue-emblem.svg";
 import { siteConfig } from '@/lib/siteConfig';
 
 const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
@@ -171,7 +171,7 @@ function LoginContent() {
 
                 <div className="bg-surface border border-line rounded-2xl px-6 py-10 sm:px-10 select-none">
                     <div className="text-center">
-                        <Image src={logo} alt="NCUE Logo" width={64} height={64} className="h-16 w-16 rounded-full mx-auto mb-5" priority />
+                        <Image src={logo} alt="NCUE Logo" width={64} height={64} className="h-16 w-16 mx-auto mb-5" priority unoptimized />
                         <h1 className="text-2xl font-bold tracking-tight text-ink">登入{siteConfig.shortName}</h1>
                         <p className="mt-2 text-sm leading-6 text-ink-soft text-pretty">
                             使用 Google 帳號一鍵登入或註冊，解鎖完整功能。

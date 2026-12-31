@@ -32,12 +32,22 @@ const nextConfig = {
     async headers() {
         return [
             {
-                // 為靜態資源設置長效快取 (1年)
-                source: '/(logo.png|banner.jpg|favicon.ico|fonts/.*)',
+                // 字型內容不會變，可長效快取 (1年)
+                source: '/fonts/:path*',
                 headers: [
                     {
                         key: 'Cache-Control',
                         value: 'public, max-age=31536000, immutable',
+                    },
+                ],
+            },
+            {
+                // 品牌圖檔網址不含雜湊，換圖時必須能更新：快取 1 天，過期後背景更新
+                source: '/(logo.png|favicon.ico|maskable_icon.png|apple-touch-icon.png|brand/.*)',
+                headers: [
+                    {
+                        key: 'Cache-Control',
+                        value: 'public, max-age=86400, stale-while-revalidate=604800',
                     },
                 ],
             },

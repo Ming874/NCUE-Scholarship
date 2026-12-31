@@ -33,14 +33,14 @@ messaging.onBackgroundMessage((payload) => {
 });
 
 // --- PWA Offline Support (Original sw.js content) ---
-const CACHE_NAME = 'ncue-scholarship-v4';
+const CACHE_NAME = 'ncue-scholarship-v5';
 const OFFLINE_URL = '/offline';
 
 const STATIC_ASSETS = [
   '/',
   '/favicon.ico',
   '/logo.png',
-  '/banner.jpg',
+  '/brand/ncue-emblem.svg',
   '/manifest.webmanifest',
   OFFLINE_URL,
   '/fonts/NotoSansTC-Regular.ttf',
@@ -48,12 +48,17 @@ const STATIC_ASSETS = [
 ];
 
 // 安裝時預先快取靜態資源
+// 逐一快取：cache.addAll 只要有一個 404 就整批失敗，連帶 SW 安裝失敗、推播收不到
 self.addEventListener('install', (event) => {
   self.skipWaiting(); // 強制跳過等待，立即進入啟動狀態
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
       console.log('[SW] Pre-caching offline page and assets');
-      return cache.addAll(STATIC_ASSETS);
+      return Promise.all(
+        STATIC_ASSETS.map((url) =>
+          cache.add(url).catch((err) => console.warn('[SW] Pre-cache skipped', url, err))
+        )
+      );
     })
   );
 });
