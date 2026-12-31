@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { rateLimit, logSecurityEvent, validateUserInput, sanitizeUserData } from '@/lib/security';
 
 /**
@@ -115,11 +116,12 @@ export async function verifyUserAuth(request, options = {}) {
 		}
 
 		// 3. 獲取用戶資料
-		const { data: userProfile, error: profileError } = await supabase
-			.from('profiles')
-			.select('id, student_id, username, role, created_at')
-			.eq('id', user.id)
-			.single();
+		const { data: userProfile, error: profileError } = await attempt(
+			db.selectFrom('profiles')
+				.select(['id', 'student_id', 'username', 'role', 'created_at'])
+				.where('id', '=', user.id)
+				.executeTakeFirst(),
+		);
 
 		if (profileError || !userProfile) {
 			logSecurityEvent('PROFILE_NOT_FOUND', { ip, endpoint, userId: user.id });

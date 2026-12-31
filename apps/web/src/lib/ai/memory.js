@@ -9,13 +9,18 @@
  */
 
 import { GoogleGenAI } from '@google/genai';
-import { supabaseServer } from '../supabase/server';
+import { db, attempt } from '../db';
 import { getSystemConfig } from '../config';
 import { GEMINI_MODEL, THINKING } from './models';
 
 // 與 /api/users/background（個資頁手動編輯）相同的長度上限
 export const BACKGROUND_MAX = 1000;
 const MEMORY_MODEL = GEMINI_MODEL;
+
+/** 讀取使用者的 AI 背景資料；以 { data, error } 回傳（error.code 42703 = 欄位不存在） */
+const readBackground = (userId) => attempt(
+    db.selectFrom('profiles').select('ai_background').where('id', '=', userId).executeTakeFirst(),
+);
 
 const MAX_ITEMS = 6;
 const MAX_ITEM_LEN = 200;
@@ -117,8 +122,7 @@ export async function mergeIntoBackground({ userId, items, apiKey = null, allowP
     const cleaned = normalizeMemoryItems(items);
     if (cleaned.length === 0) return { success: false, message: '沒有可加入記憶庫的內容。' };
 
-    const { data: profile, error: readError } = await supabaseServer
-        .from('profiles').select('ai_background').eq('id', userId).maybeSingle();
+    const { data: profile, error: readError } = await readBackground(userId);
     if (readError) {
         if (readError.code === '42703') return { success: false, message: '資料庫尚未套用 migration（缺少 ai_background 欄位）。' };
         return { success: false, message: `讀取現有背景資料失敗：${readError.message}` };
@@ -143,10 +147,9 @@ export async function mergeIntoBackground({ userId, items, apiKey = null, allowP
         }
     }
 
-    const { error: writeError } = await supabaseServer
-        .from('profiles')
-        .update({ ai_background: merged })
-        .eq('id', userId);
+    const { error: writeError } = await attempt(
+        db.updateTable('profiles').set({ ai_background: merged }).where('id', '=', userId).execute(),
+    );
     if (writeError) return { success: false, message: `寫入記憶庫失敗：${writeError.message}` };
 
     return {
@@ -250,8 +253,7 @@ ${toBullets(items)}`;
 export async function removeFromBackground({ userId, items = [], clearAll = false, apiKey = null, allowPlatformKey = true }) {
     if (!userId) return { success: false, message: '缺少使用者身分，無法修改記憶庫。' };
 
-    const { data: profile, error: readError } = await supabaseServer
-        .from('profiles').select('ai_background').eq('id', userId).maybeSingle();
+    const { data: profile, error: readError } = await readBackground(userId);
     if (readError) {
         if (readError.code === '42703') return { success: false, message: '資料庫尚未套用 migration（缺少 ai_background 欄位）。' };
         return { success: false, message: `讀取現有背景資料失敗：${readError.message}` };
@@ -261,10 +263,9 @@ export async function removeFromBackground({ userId, items = [], clearAll = fals
     if (!existing) return { success: true, background: '', removed: [], notFound: [], message: '記憶庫目前是空的，沒有可刪除的內容。' };
 
     const write = async (merged) => {
-        const { error } = await supabaseServer
-            .from('profiles')
-            .update({ ai_background: merged || null })
-            .eq('id', userId);
+        const { error } = await attempt(
+            db.updateTable('profiles').set({ ai_background: merged || null }).where('id', '=', userId).execute(),
+        );
         return error ? `寫入記憶庫失敗：${error.message}` : null;
     };
 

@@ -9,6 +9,7 @@
  */
 
 import { supabaseServer } from './supabase/server';
+import { db, attempt } from './db';
 
 const ADMIN_ROLES = ['admin', 'super_admin'];
 
@@ -17,14 +18,15 @@ const ADMIN_ROLES = ['admin', 'super_admin'];
  * 註銷前確認至少還有另一位管理員，否則以 LAST_ADMIN 拒絕。
  */
 async function assertNotLastAdmin(userId) {
-    const { data: profile, error } = await supabaseServer
-        .from('profiles').select('role').eq('id', userId).maybeSingle();
+    const { data: profile, error } = await attempt(
+        db.selectFrom('profiles').select('role').where('id', '=', userId).executeTakeFirst(),
+    );
     if (error || !ADMIN_ROLES.includes(profile?.role)) return;
 
-    const { count } = await supabaseServer
-        .from('profiles')
-        .select('id', { count: 'exact', head: true })
-        .in('role', ADMIN_ROLES);
+    const { data: admins } = await attempt(
+        db.selectFrom('profiles').select((eb) => eb.fn.countAll().as('count')).where('role', 'in', ADMIN_ROLES).executeTakeFirst(),
+    );
+    const count = admins?.count;
 
     if ((count ?? 0) <= 1) {
         const err = new Error('您是平台目前唯一的管理員，請先指派另一位管理員，再註銷此帳號。');
@@ -40,20 +42,19 @@ export async function deleteUserAccount(userId) {
 
     const cleanups = [
         // 自備 AI 金鑰密文（FK 已設 CASCADE，仍明確刪除以防資料表被改動）
-        supabaseServer.from('user_ai_keys').delete().eq('user_id', userId),
-        supabaseServer.from('line_users').update({ bound_user_id: null }).eq('bound_user_id', userId),
-        supabaseServer.from('announcement_subscriptions').delete().eq('user_id', userId),
-        supabaseServer.from('chat_history').delete().eq('user_id', userId),
-        supabaseServer.from('login_history').delete().eq('user_id', userId),
-        supabaseServer.from('system_settings').update({ updated_by: null }).eq('updated_by', userId),
+        db.deleteFrom('user_ai_keys').where('user_id', '=', userId),
+        db.updateTable('line_users').set({ bound_user_id: null }).where('bound_user_id', '=', userId),
+        db.deleteFrom('announcement_subscriptions').where('user_id', '=', userId),
+        db.deleteFrom('chat_history').where('user_id', '=', userId),
+        db.deleteFrom('login_history').where('user_id', '=', userId),
+        db.updateTable('system_settings').set({ updated_by: null }).where('updated_by', '=', userId),
     ];
     for (const query of cleanups) {
-        const { error } = await query;
+        const { error } = await attempt(query.execute());
         if (error) console.warn('[AccountDeletion] cleanup failed:', error.message);
     }
 
-    const { error: profileError } = await supabaseServer.from('profiles').delete().eq('id', userId);
-    if (profileError) throw profileError;
+    await db.deleteFrom('profiles').where('id', '=', userId).execute();
 
     const { error: authError } = await supabaseServer.auth.admin.deleteUser(userId);
     if (authError) throw authError;

@@ -4,6 +4,7 @@ import { NextResponse } from 'next/server';
 import nodemailer from 'nodemailer';
 import { verifyUserAuth, checkRateLimit, validateRequestData, logSuccessAction, handleApiError } from '@/lib/apiMiddleware';
 import { supabaseServer } from '@/lib/supabase/server';
+import { db } from '@/lib/db';
 
 // --- CORS 處理 ---
 const allowedOrigin = siteConfig.url;
@@ -81,13 +82,11 @@ export async function POST(request) {
             let profileHasMore = true;
 
             while (profileHasMore) {
-                let profileQuery = supabase.from('profiles').select('id').range(from, from + step - 1);
+                let profileQuery = db.selectFrom('profiles').select('id').offset(from).limit(step);
                 if (targetRole !== 'all') {
-                    profileQuery = profileQuery.eq('role', targetRole);
+                    profileQuery = profileQuery.where('role', '=', targetRole);
                 }
-                const { data: profiles, error: profileError } = await profileQuery;
-                
-                if (profileError) throw profileError;
+                const profiles = await profileQuery.execute();
                 
                 if (profiles && profiles.length > 0) {
                     allProfiles = [...allProfiles, ...profiles];

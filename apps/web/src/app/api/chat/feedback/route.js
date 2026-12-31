@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt, upsert } from '@/lib/db';
 import { verifyUserAuth, checkRateLimit, handleApiError } from '@/lib/apiMiddleware';
 
 /**
@@ -22,8 +22,9 @@ export async function POST(request) {
 
         // 取消回饋
         if (!rating || rating === 'none') {
-            await supabaseServer.from('ai_message_feedback')
-                .delete().eq('user_id', userId).eq('message_key', String(messageKey));
+            // 刪除失敗不回報錯誤（同原本行為）
+            await attempt(db.deleteFrom('ai_message_feedback')
+                .where('user_id', '=', userId).where('message_key', '=', String(messageKey)).execute());
             return NextResponse.json({ success: true, rating: null });
         }
 
@@ -41,10 +42,7 @@ export async function POST(request) {
             channel: 'web',
             created_at: new Date().toISOString(),
         };
-        const { error } = await supabaseServer
-            .from('ai_message_feedback')
-            .upsert(row, { onConflict: 'user_id,message_key' });
-        if (error) throw error;
+        await upsert('ai_message_feedback', row, ['user_id', 'message_key']).execute();
 
         return NextResponse.json({ success: true, rating });
     } catch (error) {

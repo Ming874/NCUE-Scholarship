@@ -12,6 +12,11 @@
  * 執行：
  *   node scripts/backfill-profile-identity.js          # 預覽（dry-run，不寫入）
  *   node scripts/backfill-profile-identity.js --apply  # 實際寫入
+ *   需要 DATABASE_URL（profiles）與 SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY（auth.users 仍經 GoTrue admin API 讀取）。
+ *   資料庫只在 docker 網路 supabase_default 上可連線，於 repo 根目錄：
+ *     docker run --rm --network supabase_default --env-file "$APP/app.env" -e SUPABASE_URL=http://kong:8000 \
+ *       -v "$PWD":/repo -w /repo/apps/web node:24-bookworm-slim node scripts/backfill-profile-identity.js [--apply]
+ *   （$APP 為部署目錄，見 deploy/README.md；SUPABASE_URL 與 compose.yml 相同改走 Kong；其他注意事項見 scripts/_db.cjs 開頭）
  *
  * 安全性：student_id 有 UNIQUE 限制，若前綴已被其他帳號使用會列為衝突並跳過，不覆蓋既有值。
  */
@@ -19,6 +24,7 @@
 const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env.local') });
 const { createClient } = require('@supabase/supabase-js');
+const { db, attempt } = require('./_db.cjs');
 
 const SUPABASE_URL = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -30,7 +36,12 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
     console.error('[Backfill] 缺少 SUPABASE_URL 或 SUPABASE_SERVICE_ROLE_KEY');
     process.exit(1);
 }
+if (!process.env.DATABASE_URL) {
+    console.error('[Backfill] 缺少 DATABASE_URL');
+    process.exit(1);
+}
 
+// 只用於 auth.admin（讀取 auth.users）；資料表一律經 DATABASE_URL 直連
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
     auth: { autoRefreshToken: false, persistSession: false },
 });
@@ -61,11 +72,11 @@ async function main() {
     const authUsers = await listAuthUsers();
     const emailById = new Map(authUsers.map(u => [u.id, u.email || '']));
 
-    const { data: profiles, error } = await supabase
-        .from('profiles')
-        .select('id, email, username, student_id, role, account_type, created_at')
-        .order('created_at', { ascending: true });
-    if (error) throw error;
+    const profiles = await db
+        .selectFrom('profiles')
+        .select(['id', 'email', 'username', 'student_id', 'role', 'account_type', 'created_at'])
+        .orderBy('created_at', 'asc')
+        .execute();
 
     const plans = [];        // 可自動補齊的
     const conflicts = [];    // 前綴已被其他帳號占用
@@ -153,7 +164,7 @@ async function main() {
     let ok = 0;
     let failed = 0;
     for (const { profile, email, patch } of plans) {
-        const { error: updateError } = await supabase.from('profiles').update(patch).eq('id', profile.id);
+        const { error: updateError } = await attempt(db.updateTable('profiles').set(patch).where('id', '=', profile.id).execute());
         if (updateError) {
             failed++;
             console.error(`  ✗ ${email}：${updateError.message}`);

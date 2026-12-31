@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { verifyUserAuth, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 import { syncAnnouncementKnowledge, reconcileKnowledge } from '@/lib/ai/knowledge';
+import { db } from '@/lib/db';
 
 /**
  * POST /api/admin/announcements/sync-knowledge
@@ -74,14 +75,12 @@ export async function GET(req) {
         const id = searchParams.get('id');
         if (!id) return NextResponse.json({ error: '未提供公告 ID' }, { status: 400 });
 
-        const { supabaseServer } = await import('@/lib/supabase/server');
-        const { data, error } = await supabaseServer
-            .from('ai_knowledge')
-            .select('title, content, metadata, updated_at')
-            .eq('announcement_id', id)
-            .maybeSingle();
+        const data = await db
+            .selectFrom('ai_knowledge')
+            .select(['title', 'content', 'metadata', 'updated_at'])
+            .where('announcement_id', '=', id)
+            .executeTakeFirst();
 
-        if (error) throw error;
         return NextResponse.json({ success: true, knowledge: data || null });
     } catch (error) {
         return handleApiError(error, 'sync-knowledge');

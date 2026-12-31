@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
 import { verifyLinkState, bindLineAccount, LINK_NONCE_COOKIE } from '@/lib/lineLinkState';
 
 export const dynamic = 'force-dynamic';
@@ -46,7 +45,7 @@ export async function GET(request) {
         if (!profileRes.ok) return fail('profile_fetch');
         const profile = await profileRes.json();
 
-        await bindLineAccount(supabaseServer, userId, profile.userId, {
+        await bindLineAccount(userId, profile.userId, {
             displayName: profile.displayName,
             pictureUrl: profile.pictureUrl,
         });

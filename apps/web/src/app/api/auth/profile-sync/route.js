@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { handleApiError, getClientIp } from '@/lib/apiMiddleware';
 import { deriveStudentIdFromEmail } from '@/lib/studentId';
 
@@ -20,21 +21,20 @@ async function ensureStudentId(profile, user) {
     if (!studentId) return profile;
 
     try {
-        const { data: taken } = await supabaseServer
-            .from('profiles').select('id').eq('student_id', studentId).neq('id', profile.id).maybeSingle();
+        const { data: taken } = await attempt(db
+            .selectFrom('profiles').select('id').where('student_id', '=', studentId).where('id', '<>', profile.id).executeTakeFirst());
         if (taken) {
             console.warn(`[ProfileSync] 學號 ${studentId} 已被 ${taken.id} 綁定，跳過 ${profile.id} 的自動補寫`);
             return profile;
         }
 
-        const { data: updated, error } = await supabaseServer
-            .from('profiles')
-            .update({ student_id: studentId })
-            .eq('id', profile.id)
-            .is('student_id', null)
-            .select()
-            .maybeSingle();
-        if (error) throw error;
+        const updated = await db
+            .updateTable('profiles')
+            .set({ student_id: studentId })
+            .where('id', '=', profile.id)
+            .where('student_id', 'is', null)
+            .returningAll()
+            .executeTakeFirst();
         return updated || profile;
     } catch (err) {
         // 併發或殘留的 UNIQUE 衝突不應讓整個登入同步失敗
@@ -71,11 +71,11 @@ export async function POST(request) {
         let profile;
 
         // 3. 檢查 Profile 是否存在 (根據 ID)
-        const { data: profileById, error: fetchError } = await supabaseServer
-            .from('profiles')
-            .select('*')
-            .eq('id', user.id)
-            .maybeSingle();
+        const { data: profileById } = await attempt(db
+            .selectFrom('profiles')
+            .selectAll()
+            .where('id', '=', user.id)
+            .executeTakeFirst());
 
         if (profileById) {
             profile = profileById;
@@ -86,20 +86,18 @@ export async function POST(request) {
             {
                 // 5. 建立全新 Profile
                 const name = user.user_metadata?.full_name || user.user_metadata?.name || '';
-                const { data: newProfile, error: createError } = await supabaseServer
-                    .from('profiles')
-                    .insert({
+                // 寫入失敗時直接丟出，由 handleApiError 處理
+                profile = await db
+                    .insertInto('profiles')
+                    .values({
                         id: user.id,
                         username: name,
                         email: email,
                         role: 'user',
                         has_agreed_to_terms: false
                     })
-                    .select()
-                    .single();
-
-                if (createError) throw createError;
-                profile = newProfile;
+                    .returningAll()
+                    .executeTakeFirstOrThrow();
             }
         }
 

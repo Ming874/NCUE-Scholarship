@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, handleApiError, checkRateLimit, logSuccessAction } from '@/lib/apiMiddleware';
 import { bindLineAccount } from '@/lib/lineLinkState';
 import { pushMessage } from '@/lib/line';
@@ -37,19 +37,22 @@ export async function POST(request) {
             return NextResponse.json({ error: '驗證嘗試次數過多，請 10 分鐘後再試' }, { status: 429 });
         }
 
-        const { data: bindCode } = await supabaseServer
-            .from('line_bind_codes')
-            .select('code, line_user_id, expires_at')
-            .eq('code', normalized)
-            .maybeSingle();
+        const { data: bindCode } = await attempt(
+            db.selectFrom('line_bind_codes')
+                .select(['code', 'line_user_id', 'expires_at'])
+                .where('code', '=', normalized)
+                .executeTakeFirst(),
+        );
 
         if (!bindCode || new Date(bindCode.expires_at) < new Date()) {
             failures.push(Date.now());
             return NextResponse.json({ error: '驗證碼無效或已過期，請重新於 LINE 輸入「帳號綁定」取得' }, { status: 400 });
         }
 
-        await bindLineAccount(supabaseServer, authCheck.user.id, bindCode.line_user_id);
-        await supabaseServer.from('line_bind_codes').delete().eq('code', normalized);
+        await bindLineAccount(authCheck.user.id, bindCode.line_user_id);
+        // 綁定已完成：刪除驗證碼失敗只記錄（驗證碼 10 分鐘後也會失效）
+        const { error: delError } = await attempt(db.deleteFrom('line_bind_codes').where('code', '=', normalized).execute());
+        if (delError) console.warn('[LINE Link] Bind code cleanup failed:', delError.message);
 
         // 通知 LINE 端：若非本人操作可立即察覺並解除
         pushMessage(bindCode.line_user_id, `您的 LINE 已綁定至平台帳號${authCheck.user.email ? `（${authCheck.user.email}）` : ''}。若這不是您本人的操作，請立即聯繫平台管理員協助解除。`)

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import nodemailer from 'nodemailer';
 import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, checkRateLimit, validateRequestData, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 import { renderAdminPromotionEmail } from '@/lib/emailTemplate';
 import { siteConfig } from '@/lib/siteConfig';
@@ -60,9 +61,9 @@ export async function PUT(request, { params }) {
     // 6. 更新用戶資料
     const supabase = supabaseServer;
 
-    // 記錄變更前角色（升級為管理員時需寄送通知信）
-    const { data: beforeRow } = await supabase
-        .from('profiles').select('role').eq('id', id).maybeSingle();
+    // 記錄變更前角色（升級為管理員時需寄送通知信）；查詢失敗視為一般使用者
+    const { data: beforeRow } = await attempt(
+        db.selectFrom('profiles').select('role').where('id', '=', id).executeTakeFirst());
     const previousRole = beforeRow?.role || 'user';
 
     const updateData = {};
@@ -83,15 +84,16 @@ export async function PUT(request, { params }) {
       );
     }
 
-    const { data, error } = await supabase
-      .from('profiles')
-      .update(updateData)
-      .eq('id', id)
-      .select('id, student_id, username, role, created_at, avatar_url')
-      .single();
+    const { data, error } = await attempt(db
+      .updateTable('profiles')
+      .set(updateData)
+      .where('id', '=', id)
+      .returning(['id', 'student_id', 'username', 'role', 'created_at', 'avatar_url'])
+      .executeTakeFirst());
 
-    if (error) {
-      console.error('Error updating user:', error);
+    // 找不到該使用者（原 .single() 的 0 筆錯誤）與資料庫錯誤一樣處理
+    if (error || !data) {
+      console.error('Error updating user:', error || `profile ${id} not found`);
       throw new Error('更新用戶資料失敗');
     }
 
@@ -169,16 +171,17 @@ export async function DELETE(request, { params }) {
         // 先解除／清理跨表關聯：資料庫多個外鍵缺 ON DELETE 規則
         // （login_history / profiles / system_settings.updated_by 直接參照 auth.users），
         // 不先清理的話 GoTrue 刪除 auth 使用者會被 FK 擋下而回 500。
+        // （Kysely 查詢在 execute() 前不會送出，以下仍依序執行）
         const cleanups = [
-            ['line_users 解除綁定', supabaseServer.from('line_users').update({ bound_user_id: null }).eq('bound_user_id', id)],
-            ['announcement_subscriptions', supabaseServer.from('announcement_subscriptions').delete().eq('user_id', id)],
-            ['chat_history', supabaseServer.from('chat_history').delete().eq('user_id', id)],
-            ['login_history', supabaseServer.from('login_history').delete().eq('user_id', id)],
-            ['system_settings.updated_by 解除關聯', supabaseServer.from('system_settings').update({ updated_by: null }).eq('updated_by', id)],
-            ['profiles', supabaseServer.from('profiles').delete().eq('id', id)],
+            ['line_users 解除綁定', db.updateTable('line_users').set({ bound_user_id: null }).where('bound_user_id', '=', id)],
+            ['announcement_subscriptions', db.deleteFrom('announcement_subscriptions').where('user_id', '=', id)],
+            ['chat_history', db.deleteFrom('chat_history').where('user_id', '=', id)],
+            ['login_history', db.deleteFrom('login_history').where('user_id', '=', id)],
+            ['system_settings.updated_by 解除關聯', db.updateTable('system_settings').set({ updated_by: null }).where('updated_by', '=', id)],
+            ['profiles', db.deleteFrom('profiles').where('id', '=', id)],
         ];
         for (const [label, query] of cleanups) {
-            const { error: cleanupErr } = await query;
+            const { error: cleanupErr } = await attempt(query.execute());
             if (cleanupErr) console.warn(`[users DELETE] cleanup ${label} failed:`, cleanupErr.message);
         }
 

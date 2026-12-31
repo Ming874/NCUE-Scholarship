@@ -3,6 +3,7 @@ import { renderEmailShell, renderEmailButton, renderInfoRow, absolutizeHtmlUrls,
 import { NextResponse } from 'next/server';
 import nodemailer from 'nodemailer';
 import { supabaseServer } from '@/lib/supabase/server'; 
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, checkRateLimit, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 
 // --- Helper Functions ---
@@ -90,11 +91,11 @@ export async function POST(request) {
             return NextResponse.json({ error: '無效的公告 ID' }, { status: 400 });
         }
 
-        const { data: announcement, error: annError } = await supabaseServer
-            .from('announcements')
-            .select('*')
-            .eq('id', announcementId)
-            .single();
+        const { data: announcement, error: annError } = await attempt(db
+            .selectFrom('announcements')
+            .selectAll()
+            .where('id', '=', announcementId)
+            .executeTakeFirst());
         if (annError || !announcement) {
             return NextResponse.json({ error: '無法取得公告資料', details: annError?.message }, { status: 500 });
         }

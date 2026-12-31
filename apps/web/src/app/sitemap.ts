@@ -1,4 +1,4 @@
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { siteConfig } from '@/lib/siteConfig';
 
 // 每次請求時產生：靜態預渲染會把 sitemap 凍結在建置當下，新公告要等下次部署才會出現
@@ -32,11 +32,12 @@ export default async function sitemap() {
   try {
     // Dynamic routes (Announcements)
     // Fetch all active announcements
-    const { data: announcements, error } = await supabaseServer
-      .from('announcements')
-      .select('id, updated_at')
-      .eq('is_active', true)
-      .order('updated_at', { ascending: false });
+    const { data: announcements, error } = await attempt(db
+      .selectFrom('announcements')
+      .select(['id', 'updated_at'])
+      .where('is_active', '=', true)
+      .orderBy('updated_at', 'desc')
+      .execute());
 
     if (error) {
       console.error('Sitemap fetch error:', error);

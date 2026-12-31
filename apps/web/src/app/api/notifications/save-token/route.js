@@ -1,4 +1,5 @@
 import { supabaseServer as supabase } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { NextResponse } from 'next/server';
 import { checkRateLimit } from '@/lib/apiMiddleware';
 
@@ -33,31 +34,30 @@ export async function POST(request) {
         }
 
         // 檢查 Token 是否已存在
-        const { data: existing } = await supabase
-            .from('fcm_tokens')
-            .select('id, user_id')
-            .eq('fcm_token', token)
-            .maybeSingle();
+        const { data: existing } = await attempt(db
+            .selectFrom('fcm_tokens')
+            .select(['id', 'user_id'])
+            .where('fcm_token', '=', token)
+            .executeTakeFirst());
 
         if (existing) {
             // 已存在：補上／更新 user_id 關聯（同一台裝置換人登入也要跟著換）
             if (user && existing.user_id !== user.id) {
-                await supabase
-                    .from('fcm_tokens')
-                    .update({ user_id: user.id, device_type: deviceType })
-                    .eq('id', existing.id);
+                await attempt(db
+                    .updateTable('fcm_tokens')
+                    .set({ user_id: user.id, device_type: deviceType })
+                    .where('id', '=', existing.id)
+                    .execute());
             }
             return NextResponse.json({ message: 'Token already exists', linked: !!user });
         }
 
         // 插入新 Token
-        const { error } = await supabase.from('fcm_tokens').insert({
+        await db.insertInto('fcm_tokens').values({
             fcm_token: token,
             user_id: user?.id || null,
             device_type: deviceType
-        });
-
-        if (error) throw error;
+        }).execute();
 
         return NextResponse.json({ message: 'Token saved successfully', linked: !!user });
     } catch (error) {

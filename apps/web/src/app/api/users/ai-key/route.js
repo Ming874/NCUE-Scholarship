@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { normalizeGeminiKey, isLikelyGeminiKey, maskGeminiKey, KEY_STORAGES } from '@ncue/core';
 import { verifyUserAuth, checkRateLimit, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt, upsert } from '@/lib/db';
 import { encryptSecret, isSecretBoxReady } from '@/lib/secretBox';
 import { getAiKeyState, describeAiKeyState, validateGeminiKey } from '@/lib/ai/userKey';
 import { deleteUserAccount } from '@/lib/accountDeletion';
@@ -77,14 +77,12 @@ export async function PUT(request) {
 
         // 密文存於 user_ai_keys（僅 service role 可存取）；本機模式則不留任何密文
         if (storage === 'server') {
-            const { error: keyError } = await supabaseServer
-                .from('user_ai_keys')
-                .upsert({
-                    user_id: userId,
-                    provider: 'gemini',
-                    cipher: encryptSecret(key),
-                    updated_at: new Date().toISOString(),
-                }, { onConflict: 'user_id' });
+            const { error: keyError } = await attempt(upsert('user_ai_keys', {
+                user_id: userId,
+                provider: 'gemini',
+                cipher: encryptSecret(key),
+                updated_at: new Date().toISOString(),
+            }, 'user_id').execute());
             if (keyError) {
                 if (keyError.code === '42P01') {
                     return NextResponse.json({ error: '資料庫尚未套用 migration（缺少 user_ai_keys 資料表），請聯繫平台維護團隊' }, { status: 500 });
@@ -92,19 +90,20 @@ export async function PUT(request) {
                 throw keyError;
             }
         } else {
-            const { error: deleteError } = await supabaseServer.from('user_ai_keys').delete().eq('user_id', userId);
+            const { error: deleteError } = await attempt(db.deleteFrom('user_ai_keys').where('user_id', '=', userId).execute());
             if (deleteError && deleteError.code !== '42P01') throw deleteError;
         }
 
-        const { error: updateError } = await supabaseServer
-            .from('profiles')
-            .update({
+        const { error: updateError } = await attempt(db
+            .updateTable('profiles')
+            .set({
                 account_type: 'external',
                 gemini_key_storage: storage,
                 gemini_key_hint: maskGeminiKey(key),
                 gemini_key_updated_at: new Date().toISOString(),
             })
-            .eq('id', userId);
+            .where('id', '=', userId)
+            .execute());
 
         if (updateError) {
             if (updateError.code === '42703') {

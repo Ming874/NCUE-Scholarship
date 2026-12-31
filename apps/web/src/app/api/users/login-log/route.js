@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, handleApiError, getClientIp } from '@/lib/apiMiddleware';
 
 export async function POST(request) {
@@ -16,38 +16,36 @@ export async function POST(request) {
         const userAgent = request.headers.get('user-agent') || 'unknown';
 
         // 去重：同一使用者 5 分鐘內已有登入紀錄則跳過，避免重新整理 / 多分頁 / token 刷新造成重複列
-        const { data: recent } = await supabaseServer
-            .from('login_history')
+        const { data: recent } = await attempt(db
+            .selectFrom('login_history')
             .select('login_at')
-            .eq('user_id', user.id)
-            .order('login_at', { ascending: false })
+            .where('user_id', '=', user.id)
+            .orderBy('login_at', 'desc')
             .limit(1)
-            .maybeSingle();
+            .executeTakeFirst());
         if (recent?.login_at && (Date.now() - new Date(recent.login_at).getTime()) < 5 * 60 * 1000) {
             return NextResponse.json({ success: true, deduped: true });
         }
 
-        // 1. Insert into login_history
-        const { error: historyError } = await supabaseServer
-            .from('login_history')
-            .insert({
+        // 1. Insert into login_history（失敗時直接丟出，由 handleApiError 處理）
+        await db
+            .insertInto('login_history')
+            .values({
                 user_id: user.id,
                 ip_address: ip,
                 user_agent: userAgent
-            });
-
-        if (historyError) throw historyError;
+            })
+            .execute();
 
         // 2. Update profile last login
-        const { error: profileError } = await supabaseServer
-            .from('profiles')
-            .update({
+        await db
+            .updateTable('profiles')
+            .set({
                 last_login_at: new Date().toISOString(),
                 last_login_ip: ip
             })
-            .eq('id', user.id);
-
-        if (profileError) throw profileError;
+            .where('id', '=', user.id)
+            .execute();
 
         return NextResponse.json({ success: true });
 
@@ -65,14 +63,13 @@ export async function GET(request) {
         });
         if (!authCheck.success) return authCheck.error;
 
-        const { data, error } = await supabaseServer
-            .from('login_history')
-            .select('login_at, ip_address')
-            .eq('user_id', authCheck.user.id)
-            .order('login_at', { ascending: false })
-            .limit(10);
-
-        if (error) throw error;
+        const data = await db
+            .selectFrom('login_history')
+            .select(['login_at', 'ip_address'])
+            .where('user_id', '=', authCheck.user.id)
+            .orderBy('login_at', 'desc')
+            .limit(10)
+            .execute();
 
         return NextResponse.json({ history: data });
 

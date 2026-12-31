@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { getClientIp } from '@/lib/apiMiddleware';
 
 export async function POST(request) {
@@ -21,12 +21,13 @@ export async function POST(request) {
     // 2. Check for duplicate view in the last hour
     const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
 
-    const { data: existingViews, error: searchError } = await supabaseServer
-      .from('announcement_views')
+    const { data: existingViews, error: searchError } = await attempt(db
+      .selectFrom('announcement_views')
       .select('id')
-      .eq('announcement_id', announcementId)
-      .eq('ip_address', ip)
-      .gte('viewed_at', oneHourAgo);
+      .where('announcement_id', '=', announcementId)
+      .where('ip_address', '=', ip)
+      .where('viewed_at', '>=', oneHourAgo)
+      .execute());
 
     if (searchError) {
       console.error('Error checking views:', searchError);
@@ -37,12 +38,13 @@ export async function POST(request) {
 
     // 3. If no recent view, record it
     if (!existingViews || existingViews.length === 0) {
-      const { error: insertError } = await supabaseServer
-        .from('announcement_views')
-        .insert({
+      const { error: insertError } = await attempt(db
+        .insertInto('announcement_views')
+        .values({
           announcement_id: announcementId,
           ip_address: ip
-        });
+        })
+        .execute());
 
       if (insertError) {
         console.error('Error inserting view:', insertError);
@@ -54,11 +56,11 @@ export async function POST(request) {
     }
 
     // 4. Get current count (it should be updated by trigger if we inserted)
-    const { data: announcement, error: getError } = await supabaseServer
-      .from('announcements')
+    const { data: announcement, error: getError } = await attempt(db
+      .selectFrom('announcements')
       .select('view_count')
-      .eq('id', announcementId)
-      .single();
+      .where('id', '=', announcementId)
+      .executeTakeFirstOrThrow());
 
     if (getError) {
        return NextResponse.json({ error: getError.message }, { status: 500 });

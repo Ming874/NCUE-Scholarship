@@ -1,4 +1,4 @@
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { messaging } from '@/lib/firebase-admin';
 import { siteConfig } from '@/lib/siteConfig';
 
@@ -62,7 +62,9 @@ export async function sendPushToTokens({ tokens, title, body, data = {}, link })
     }
 
     if (invalid.length > 0) {
-        await supabaseServer.from('fcm_tokens').delete().in('fcm_token', invalid);
+        // 清理失效 token 失敗不影響推播結果（與原本 supabase-js 不丟例外的行為一致）
+        const { error } = await attempt(db.deleteFrom('fcm_tokens').where('fcm_token', 'in', invalid).execute());
+        if (error) console.warn('[Push] Failed to remove invalid tokens:', error.message);
     }
 
     return { successCount, failureCount, removed: invalid.length };
@@ -73,18 +75,13 @@ export async function sendPushToUsers({ userIds, title, body, data = {}, link })
     const ids = [...new Set((userIds || []).filter(Boolean))];
     if (ids.length === 0) return { successCount: 0, failureCount: 0, removed: 0 };
 
-    const { data: rows, error } = await supabaseServer
-        .from('fcm_tokens')
-        .select('fcm_token')
-        .in('user_id', ids);
-    if (error) throw error;
+    const rows = await db.selectFrom('fcm_tokens').select('fcm_token').where('user_id', 'in', ids).execute();
 
     return sendPushToTokens({ tokens: (rows || []).map((r) => r.fcm_token), title, body, data, link });
 }
 
 /** 對所有已註冊裝置發送推播（新公告廣播用） */
 export async function sendPushToAll({ title, body, data = {}, link }) {
-    const { data: rows, error } = await supabaseServer.from('fcm_tokens').select('fcm_token');
-    if (error) throw error;
+    const rows = await db.selectFrom('fcm_tokens').select('fcm_token').execute();
     return sendPushToTokens({ tokens: (rows || []).map((r) => r.fcm_token), title, body, data, link });
 }

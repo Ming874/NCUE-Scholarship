@@ -12,7 +12,9 @@ import re
 import sys
 
 APP_KEYS = [
-    # Supabase（SUPABASE_URL 由 compose.yml 覆寫為 http://kong:8000）
+    # 資料庫（Kysely 直連；scholarship_app 角色，見 supabase/migrations/20261231000000_app_db_role.sql）
+    "DATABASE_URL",
+    # Supabase（SUPABASE_URL 由 compose.yml 覆寫為 http://kong:8000；登入仍走 GoTrue）
     "NEXT_PUBLIC_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_ANON_KEY", "SUPABASE_URL",
     "SUPABASE_SERVICE_ROLE_KEY", "JWT_SECRET",
     # 站台

@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { db, attempt, upsert } from './db';
 
 /**
  * LINE Login OAuth 的 state 簽章（防 CSRF + 攜帶 userId 過橋）
@@ -42,18 +43,15 @@ export function verifyLinkState(state, nonce) {
 }
 
 /** 完成綁定：一位使用者僅能綁一個 LINE 帳號（清除舊綁定），LINE 帳號亦僅屬於一位使用者 */
-export async function bindLineAccount(supabaseServer, userId, lineUserId, profile = {}) {
-    // 清除此使用者既有綁定 + 此 LINE 帳號的舊歸屬
-    await supabaseServer.from('line_users').update({ bound_user_id: null }).eq('bound_user_id', userId);
+export async function bindLineAccount(userId, lineUserId, profile = {}) {
+    // 清除此使用者既有綁定 + 此 LINE 帳號的舊歸屬（原本即不檢查此步錯誤）
+    await attempt(db.updateTable('line_users').set({ bound_user_id: null }).where('bound_user_id', '=', userId).execute());
 
-    const { error } = await supabaseServer
-        .from('line_users')
-        .upsert({
-            line_user_id: lineUserId,
-            bound_user_id: userId,
-            ...(profile.displayName ? { display_name: profile.displayName } : {}),
-            ...(profile.pictureUrl ? { picture_url: profile.pictureUrl } : {}),
-            updated_at: new Date().toISOString(),
-        }, { onConflict: 'line_user_id' });
-    if (error) throw error;
+    await upsert('line_users', {
+        line_user_id: lineUserId,
+        bound_user_id: userId,
+        ...(profile.displayName ? { display_name: profile.displayName } : {}),
+        ...(profile.pictureUrl ? { picture_url: profile.pictureUrl } : {}),
+        updated_at: new Date().toISOString(),
+    }, 'line_user_id').execute();
 }

@@ -16,7 +16,8 @@
 
 import { Type } from '@google/genai';
 import { load as cheerioLoad } from 'cheerio';
-import { supabaseServer } from '../supabase/server';
+import { jsonObjectFrom } from 'kysely/helpers/postgres';
+import { db, attempt, upsert, jsonb } from '../db';
 import { getSystemConfig } from '../config';
 import { searchKnowledge, listKnowledge, cleanContent } from './knowledge';
 import { mergeIntoBackground, normalizeMemoryItems, removeFromBackground, splitBackgroundLines } from './memory';
@@ -374,11 +375,12 @@ const executors = {
     },
 
     async get_scholarship_details({ announcement_id }) {
-        const { data: row, error } = await supabaseServer
-            .from('ai_knowledge')
-            .select('announcement_id, title, content, metadata')
-            .eq('announcement_id', announcement_id)
-            .maybeSingle();
+        const { data: row, error } = await attempt(
+            db.selectFrom('ai_knowledge')
+                .select(['announcement_id', 'title', 'content', 'metadata'])
+                .where('announcement_id', '=', announcement_id)
+                .executeTakeFirst(),
+        );
 
         if (error || !row) {
             return { found: false, message: '查無此公告（可能已下架或 ID 錯誤）。' };
@@ -398,11 +400,13 @@ const executors = {
             .map(k => String(k || '').trim()).filter(Boolean).slice(0, 3);
         if (terms.length === 0) return { found: 0, message: '未提供關鍵字。' };
 
-        const { data: faqs, error } = await supabaseServer
-            .from('faqs')
-            .select('question, answer')
-            .eq('is_active', true)
-            .order('display_order', { ascending: true });
+        const { data: faqs, error } = await attempt(
+            db.selectFrom('faqs')
+                .select(['question', 'answer'])
+                .where('is_active', '=', true)
+                .orderBy('display_order', 'asc')
+                .execute(),
+        );
         if (error) return { error: `FAQ 查詢失敗: ${error.message}` };
 
         const flatten = (answer) => (Array.isArray(answer) ? answer : [])
@@ -494,23 +498,22 @@ const executors = {
         }
         const days = Math.min(14, Math.max(1, parseInt(days_before, 10) || 3));
 
-        const { data: ann } = await supabaseServer
-            .from('announcements')
-            .select('id, title, application_end_date, is_active')
-            .eq('id', announcement_id)
-            .maybeSingle();
+        const { data: ann } = await attempt(
+            db.selectFrom('announcements')
+                .select(['id', 'title', 'application_end_date', 'is_active'])
+                .where('id', '=', announcement_id)
+                .executeTakeFirst(),
+        );
         if (!ann || !ann.is_active) return { success: false, message: '查無此公告或公告已下架，無法訂閱。' };
         if (!ann.application_end_date) return { success: false, message: '此公告未設定截止日期，無法訂閱截止提醒。' };
         if (ann.application_end_date < todayInTaipei()) return { success: false, message: '此公告已截止，無法訂閱提醒。' };
 
-        const { error } = await supabaseServer
-            .from('announcement_subscriptions')
-            .upsert({
-                user_id: context.userId,
-                announcement_id: ann.id,
-                days_before: days,
-                notified_at: null,
-            }, { onConflict: 'user_id,announcement_id' });
+        const { error } = await attempt(upsert('announcement_subscriptions', {
+            user_id: context.userId,
+            announcement_id: ann.id,
+            days_before: days,
+            notified_at: null,
+        }, ['user_id', 'announcement_id']).execute());
         if (error) return { success: false, message: `訂閱失敗：${error.message}` };
 
         return {
@@ -563,10 +566,17 @@ const executors = {
 
     async list_my_subscriptions(_args, context = {}) {
         if (!context.userId) return notSignedIn(context, '查看訂閱');
-        const { data, error } = await supabaseServer
-            .from('announcement_subscriptions')
-            .select('announcement_id, days_before, notified_at, created_at, announcements:announcement_id(id, title, category, application_end_date, is_active)')
-            .eq('user_id', context.userId);
+        const { data, error } = await attempt(
+            db.selectFrom('announcement_subscriptions')
+                .select(['announcement_id', 'days_before', 'notified_at', 'created_at'])
+                .select((eb) => jsonObjectFrom(
+                    eb.selectFrom('announcements')
+                        .select(['id', 'title', 'category', 'application_end_date', 'is_active'])
+                        .whereRef('announcements.id', '=', 'announcement_subscriptions.announcement_id'),
+                ).as('announcements'))
+                .where('user_id', '=', context.userId)
+                .execute(),
+        );
         if (error) return { error: `查詢訂閱失敗：${error.message}` };
 
         const today = todayInTaipei();
@@ -596,18 +606,23 @@ const executors = {
         if (confirmed !== true) {
             return { success: false, message: '尚未取得使用者同意。請先說明要取消哪一則公告的提醒，等使用者明確同意後再呼叫本工具。' };
         }
-        const { data: sub } = await supabaseServer
-            .from('announcement_subscriptions')
-            .select('id, announcements:announcement_id(title)')
-            .eq('user_id', context.userId)
-            .eq('announcement_id', announcement_id)
-            .maybeSingle();
+        const { data: sub } = await attempt(
+            db.selectFrom('announcement_subscriptions')
+                .select('id')
+                .select((eb) => jsonObjectFrom(
+                    eb.selectFrom('announcements')
+                        .select('title')
+                        .whereRef('announcements.id', '=', 'announcement_subscriptions.announcement_id'),
+                ).as('announcements'))
+                .where('user_id', '=', context.userId)
+                .where('announcement_id', '=', announcement_id)
+                .executeTakeFirst(),
+        );
         if (!sub) return { success: false, message: '使用者並未訂閱此公告，無需取消。可用 list_my_subscriptions 確認目前的訂閱。' };
 
-        const { error } = await supabaseServer
-            .from('announcement_subscriptions')
-            .delete()
-            .eq('id', sub.id);
+        const { error } = await attempt(
+            db.deleteFrom('announcement_subscriptions').where('id', '=', sub.id).execute(),
+        );
         if (error) return { success: false, message: `取消失敗：${error.message}` };
 
         const title = sub.announcements?.title || '該公告';
@@ -642,11 +657,13 @@ const executors = {
             .map(id => String(id || '').trim()).filter(Boolean))].slice(0, 4);
         if (ids.length < 2) return { error: '至少需要 2 筆公告 ID 才能比較。請先用搜尋／列表工具取得公告 ID。' };
 
-        const { data, error } = await supabaseServer
-            .from('announcements')
-            .select('id, title, category, application_start_date, application_end_date, target_audience, application_limitations, submission_method, external_urls, summary, is_active')
-            .in('id', ids)
-            .eq('is_active', true); // 未上架（草稿 / 下架）公告不可外流
+        const { data, error } = ids.length === 0 ? { data: [], error: null } : await attempt(
+            db.selectFrom('announcements')
+                .select(['id', 'title', 'category', 'application_start_date', 'application_end_date', 'target_audience', 'application_limitations', 'submission_method', 'external_urls', 'summary', 'is_active'])
+                .where('id', 'in', ids)
+                .where('is_active', '=', true) // 未上架（草稿 / 下架）公告不可外流
+                .execute(),
+        );
         if (error) return { error: `查詢公告失敗：${error.message}` };
 
         const today = todayInTaipei();
@@ -687,15 +704,15 @@ const executors = {
     async get_deadline_calendar({ month, from, to, announcement_ids } = {}) {
         const today = todayInTaipei();
         const siteUrl = siteConfig.url;
-        const SELECT = 'id, title, category, application_start_date, application_end_date, submission_method, is_active';
+        const SELECT = ['id', 'title', 'category', 'application_start_date', 'application_end_date', 'submission_method', 'is_active'];
         const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
 
-        let query = supabaseServer.from('announcements').select(SELECT).eq('is_active', true);
+        let query = db.selectFrom('announcements').select(SELECT).where('is_active', '=', true);
         let range = null;
 
         const ids = (Array.isArray(announcement_ids) ? announcement_ids : []).map(id => String(id || '').trim()).filter(Boolean).slice(0, 10);
         if (ids.length > 0) {
-            query = query.in('id', ids);
+            query = query.where('id', 'in', ids);
         } else {
             let start = isDate(from) ? from : null;
             let end = isDate(to) ? to : null;
@@ -707,10 +724,10 @@ const executors = {
             end = end || shiftDate(start, 30);
             if (end < start) [start, end] = [end, start];
             range = { from: start, to: end };
-            query = query.gte('application_end_date', start).lte('application_end_date', end);
+            query = query.where('application_end_date', '>=', start).where('application_end_date', '<=', end);
         }
 
-        const { data, error } = await query.order('application_end_date', { ascending: true }).limit(40);
+        const { data, error } = await attempt(query.orderBy('application_end_date', 'asc').limit(40).execute());
         if (error) return { error: `查詢截止日程失敗：${error.message}` };
 
         const rows = (data || []).filter(a => a.application_end_date);
@@ -751,20 +768,22 @@ const executors = {
         let derived = [];
         if (context.userId) {
             try {
-                const { data: prof } = await supabaseServer
-                    .from('profiles').select('ai_background').eq('id', context.userId).maybeSingle();
+                const prof = await db
+                    .selectFrom('profiles').select('ai_background').where('id', '=', context.userId).executeTakeFirst();
                 derived = extractCriteriaFromBackground(prof?.ai_background || '');
             } catch { /* 欄位未建立時略過 */ }
         }
         const all = buildCriteria([...given, ...derived]);
 
         const today = todayInTaipei();
-        const { data, error } = await supabaseServer
-            .from('announcements')
-            .select('id, title, category, application_end_date, target_audience, application_limitations, summary')
-            .eq('is_active', true)
-            .or(`application_end_date.gte.${today},application_end_date.is.null`)
-            .limit(300);
+        const { data, error } = await attempt(
+            db.selectFrom('announcements')
+                .select(['id', 'title', 'category', 'application_end_date', 'target_audience', 'application_limitations', 'summary'])
+                .where('is_active', '=', true)
+                .where((eb) => eb.or([eb('application_end_date', '>=', today), eb('application_end_date', 'is', null)]))
+                .limit(300)
+                .execute(),
+        );
         if (error) return { error: `查詢公告失敗：${error.message}` };
 
         const result = scoreAnnouncements(data || [], all, { limit: Math.min(Number(limit) || 8, 15) });
@@ -802,11 +821,12 @@ const executors = {
         const now = new Date().toISOString();
         const rationale = `AI 助理即時回報（${context.channel || 'web'}）：${String(reason || '知識庫與 FAQ 皆查無資料').trim().slice(0, 400)}`;
 
-        const { data: existing, error: readError } = await supabaseServer
-            .from('ai_knowledge_gaps')
-            .select('id, status, frequency, sample_questions')
-            .eq('topic_key', topicKey)
-            .maybeSingle();
+        const { data: existing, error: readError } = await attempt(
+            db.selectFrom('ai_knowledge_gaps')
+                .select(['id', 'status', 'frequency', 'sample_questions'])
+                .where('topic_key', '=', topicKey)
+                .executeTakeFirst(),
+        );
         if (readError) return { success: false, message: `回報失敗：${readError.message}` };
 
         if (existing) {
@@ -814,36 +834,37 @@ const executors = {
                 return { success: true, duplicate: true, message: '此主題管理員先前已處理（已發佈 FAQ 或判定不需處理），不重複回報。' };
             }
             const samples = [...new Set([...(existing.sample_questions || []), q])].slice(0, 6);
-            const { error } = await supabaseServer.from('ai_knowledge_gaps').update({
-                sample_questions: samples,
+            const { error } = await attempt(db.updateTable('ai_knowledge_gaps').set({
+                sample_questions: jsonb(samples),
                 frequency: (existing.frequency || 0) + 1,
                 last_evaluated_at: now,
                 updated_at: now,
-            }).eq('id', existing.id);
+            }).where('id', '=', existing.id).execute());
             if (error) return { success: false, message: `回報失敗：${error.message}` };
             return { success: true, duplicate: true, message: '此主題已在待處理清單中，已累計一次提問。' };
         }
 
-        const { error } = await supabaseServer.from('ai_knowledge_gaps').insert({
+        const { error } = await attempt(db.insertInto('ai_knowledge_gaps').values({
             topic: t,
             topic_key: topicKey,
             representative_question: q,
-            sample_questions: [q],
+            sample_questions: jsonb([q]),
             frequency: 1,
             rationale,
             status: 'pending',
-        });
+        }).execute());
         if (error) return { success: false, message: `回報失敗：${error.message}` };
         return { success: true, message: '已回報給管理員作為知識缺口。回覆使用者時簡短說明「已將此問題回報給承辦單位」即可，並建議聯繫生輔組。' };
     },
 
     async get_profile_prefill(_args, context = {}) {
         if (!context.userId) return notSignedIn(context, '取得預填資料');
-        const { data: prof, error } = await supabaseServer
-            .from('profiles')
-            .select('username, student_id, email, account_type, ai_background')
-            .eq('id', context.userId)
-            .maybeSingle();
+        const { data: prof, error } = await attempt(
+            db.selectFrom('profiles')
+                .select(['username', 'student_id', 'email', 'account_type', 'ai_background'])
+                .where('id', '=', context.userId)
+                .executeTakeFirst(),
+        );
         if (error || !prof) return { success: false, message: '讀取個人資料失敗。' };
 
         const isExternal = prof.account_type === 'external';
