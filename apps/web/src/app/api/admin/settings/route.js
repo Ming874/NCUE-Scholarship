@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { supabaseServer } from '@/lib/supabase/server';
 import { verifyUserAuth, handleApiError } from '@/lib/apiMiddleware';
+import { invalidateSystemConfig } from '@/lib/config';
 
 const ALLOWED_KEYS = [
   'GEMINI_API_KEY', 'SERP_API_KEY', 'NEXT_PUBLIC_TINYMCE_API_KEY', 'GCP_SERVICE_ACCOUNT_JSON', 'AI_ASSISTANT_ENABLED',
@@ -122,6 +123,7 @@ export async function POST(request) {
       });
 
     if (error) throw error;
+    invalidateSystemConfig(key);
 
     return NextResponse.json({ success: true, message: 'Setting updated successfully' });
 

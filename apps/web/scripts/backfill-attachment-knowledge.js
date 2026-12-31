@@ -100,13 +100,15 @@ async function main() {
                 const buffer = await fs.readFile(filePath);
 
                 const result = await ai.models.generateContent({
-                    model: 'gemini-3.8-flash', // 與 src/lib/ai/models.js 的 GEMINI_MODEL 同步
+                    model: 'gemini-helium', // 與 src/lib/ai/models.js 的 GEMINI_MODEL 同步
                     contents: [{
                         parts: [
-                            { inlineData: { mimeType: 'application/pdf', data: buffer.toString('base64') } },
+                            // 與 models.js 的 inlineFilePart 相同：頁面影像 + 抽取文字
+                            { inlineData: { mimeType: 'application/pdf', data: buffer.toString('base64') }, documentMetadata: { contentLayers: ['PAGE_IMAGE', 'PAGE_TEXT'] } },
                             { text: '請將這份 PDF 的內容完整轉為純文字。保留條列項目與表格中的所有數字、日期、金額與條件；不要加入任何註解或摘要，只輸出文件內容本身。' },
                         ],
                     }],
+                    config: { thinkingConfig: { thinkingLevel: 'minimal' } },
                 });
                 const text = (result.text || '').trim();
                 if (text) sections.push(`--- 附件「${att.file_name}」全文 ---\n${text.slice(0, MAX_TEXT_PER_ATTACHMENT)}`);

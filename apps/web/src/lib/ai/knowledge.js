@@ -16,7 +16,7 @@ import path from 'path';
 import { GoogleGenAI } from '@google/genai';
 import { supabaseServer } from '../supabase/server';
 import { getSystemConfig } from '../config';
-import { GEMINI_MODEL } from './models';
+import { GEMINI_MODEL, THINKING, inlineFilePart } from './models';
 
 // 附件全文抽取上限（成本控制）
 const MAX_PDF_PER_ANNOUNCEMENT = 3;
@@ -39,7 +39,6 @@ export async function embedText(text, taskType = 'RETRIEVAL_DOCUMENT', keyOverri
     try {
         const apiKey = keyOverride || await getSystemConfig('GEMINI_API_KEY');
         if (!apiKey) return null;
-        const { GoogleGenAI } = await import('@google/genai');
         const ai = new GoogleGenAI({ apiKey });
         const r = await ai.models.embedContent({
             model: EMBEDDING_MODEL,
@@ -81,10 +80,11 @@ async function extractAttachmentTexts(attachments = []) {
                 model: GEMINI_MODEL,
                 contents: [{
                     parts: [
-                        { inlineData: { mimeType: 'application/pdf', data: buffer.toString('base64') } },
+                        inlineFilePart('application/pdf', buffer.toString('base64')),
                         { text: '請將這份 PDF 的內容完整轉為純文字。保留條列項目與表格中的所有數字、日期、金額與條件；不要加入任何註解或摘要，只輸出文件內容本身。' },
                     ],
                 }],
+                config: { thinkingConfig: { thinkingLevel: THINKING.utility } },
             });
             const text = (result.text || '').trim();
             if (text) {
@@ -273,6 +273,27 @@ export async function reconcileKnowledge({ force = false } = {}) {
         }
     }
 
+    // 1b. 內容未變但缺向量的條目補上 embedding（例如同步當下 embedding API 失敗）：
+    //     上面的增量判斷會一直跳過它們，不補的話這些公告永遠只能被關鍵字搜到
+    let embedded = 0;
+    const { data: missingVec, error: mvError } = await supabaseServer
+        .from('ai_knowledge')
+        .select('announcement_id, title, content')
+        .is('embedding', null)
+        .limit(100);
+    if (!mvError) {
+        for (const row of missingVec || []) {
+            if (!activeIds.has(row.announcement_id)) continue;
+            const vec = await embedText(`${row.title}\n${row.content}`, 'RETRIEVAL_DOCUMENT');
+            if (!vec) break; // 金鑰／額度問題時不要整批重試
+            const { error } = await supabaseServer
+                .from('ai_knowledge')
+                .update({ embedding: vec })
+                .eq('announcement_id', row.announcement_id);
+            if (!error) embedded++;
+        }
+    }
+
     // 2. Remove stale entries (deleted or unpublished announcements)
     let removed = 0;
     const { data: knowledgeRows, error: kError } = await supabaseServer
@@ -292,7 +313,7 @@ export async function reconcileKnowledge({ force = false } = {}) {
         }
     }
 
-    return { success: true, upserted, skipped, removed, totalActive: activeIds.size };
+    return { success: true, upserted, skipped, embedded, removed, totalActive: activeIds.size };
 }
 
 /**
@@ -307,17 +328,40 @@ export async function searchKnowledge(keywords = [], { limit = 8, apiKey = null 
 
     if (terms.length === 0) return [];
 
+    // 兩路檢索同時進行（原本逐一等待：每個關鍵字一次 DB 往返，再加 embedding API 與向量 RPC）
     // ── 路 1：關鍵字檢索（ilike，永遠執行作為保底）──
-    const keywordRanks = new Map(); // announcement_id -> rank（0 最佳）
-    const rowStore = new Map();     // announcement_id -> row
-    let kwRank = 0;
-    for (const term of terms) {
+    const keywordQueries = terms.map(term => {
         const escaped = term.replace(/[%_]/g, m => `\\${m}`).replace(/[,()"]/g, ' '); // 防 .or() 篩選字串注入
-        const { data, error } = await supabaseServer
+        return supabaseServer
             .from('ai_knowledge')
             .select('announcement_id, title, content, metadata')
             .or(`title.ilike.%${escaped}%,content.ilike.%${escaped}%`)
             .limit(limit * 2);
+    });
+
+    // ── 路 2：語意檢索（向量；embedding 未回填或 RPC 不存在時自動略過）──
+    const semanticQuery = (async () => {
+        try {
+            // 語意檢索的 embedding 也走呼叫者的金鑰（校外使用者自付其 AI 用量）
+            const queryVec = await embedText(terms.join('，'), 'RETRIEVAL_QUERY', apiKey);
+            if (!queryVec) return [];
+            const { data, error } = await supabaseServer.rpc('match_ai_knowledge', {
+                query_embedding: queryVec,
+                match_count: limit * 2,
+            });
+            return !error && Array.isArray(data) ? data : [];
+        } catch (e) {
+            console.warn('[AIKnowledge] Semantic search unavailable, keyword only:', e.message);
+            return [];
+        }
+    })();
+
+    const [keywordResults, semanticRows] = await Promise.all([Promise.all(keywordQueries), semanticQuery]);
+
+    const keywordRanks = new Map(); // announcement_id -> rank（0 最佳）
+    const rowStore = new Map();     // announcement_id -> row
+    let kwRank = 0;
+    for (const { data, error } of keywordResults) { // 依關鍵字順序計排名，與原本逐一查詢的結果一致
         if (error) { console.error('[AIKnowledge] Keyword search failed:', error); continue; }
         for (const row of data || []) {
             rowStore.set(row.announcement_id, row);
@@ -325,29 +369,14 @@ export async function searchKnowledge(keywords = [], { limit = 8, apiKey = null 
         }
     }
 
-    // ── 路 2：語意檢索（向量；embedding 未回填或 RPC 不存在時自動略過）──
     const semanticRanks = new Map();
-    try {
-        // 語意檢索的 embedding 也走呼叫者的金鑰（校外使用者自付其 AI 用量）
-        const queryVec = await embedText(terms.join('，'), 'RETRIEVAL_QUERY', apiKey);
-        if (queryVec) {
-            const { data, error } = await supabaseServer.rpc('match_ai_knowledge', {
-                query_embedding: queryVec,
-                match_count: limit * 2,
-            });
-            if (!error && Array.isArray(data)) {
-                let sRank = 0;
-                for (const row of data) {
-                    rowStore.set(row.announcement_id, {
-                        announcement_id: row.announcement_id, title: row.title,
-                        content: row.content, metadata: row.metadata,
-                    });
-                    semanticRanks.set(row.announcement_id, sRank++);
-                }
-            }
-        }
-    } catch (e) {
-        console.warn('[AIKnowledge] Semantic search unavailable, keyword only:', e.message);
+    let sRank = 0;
+    for (const row of semanticRows) {
+        rowStore.set(row.announcement_id, {
+            announcement_id: row.announcement_id, title: row.title,
+            content: row.content, metadata: row.metadata,
+        });
+        semanticRanks.set(row.announcement_id, sRank++);
     }
 
     // ── RRF 合併（Reciprocal Rank Fusion, k=60）──

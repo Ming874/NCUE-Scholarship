@@ -15,7 +15,7 @@ import { supabaseServer } from '../supabase/server';
 import { getSystemConfig, setSystemConfig } from '../config';
 import { searchKnowledge } from './knowledge';
 import { validateFaqBlocks } from '../faqBlocks';
-import { GEMINI_MODEL } from './models';
+import { GEMINI_MODEL, THINKING } from './models';
 
 const EVAL_MODEL = GEMINI_MODEL;
 const MAX_QUESTIONS = 400;      // 送入 LLM 的提問上限（成本控制）
@@ -127,7 +127,7 @@ ${downvotedQuestions.length ? `【AI 回覆曾被學生標記為不佳的提問�
         const r = await ai.models.generateContent({
             model: EVAL_MODEL,
             contents: [{ parts: [{ text: prompt }] }],
-            config: { responseMimeType: 'application/json', temperature: 0.2 },
+            config: { responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: THINKING.analysis } },
         });
         parsed = extractJson(r.text || '');
     } catch (e) {
@@ -225,7 +225,7 @@ ${grounding ? `【平台知識庫參考資料（請據此作答，勿捏造）�
         const r = await ai.models.generateContent({
             model: EVAL_MODEL,
             contents: [{ parts: [{ text: prompt }] }],
-            config: { responseMimeType: 'application/json', temperature: 0.4 },
+            config: { responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: THINKING.analysis } },
         });
         const parsed = extractJson(r.text || '');
         const question = String(parsed?.question || gap.topic || '').trim().slice(0, 300);

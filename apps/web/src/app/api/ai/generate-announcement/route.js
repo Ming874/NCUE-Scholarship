@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { GoogleGenAI } from '@google/genai';
 import { getSystemConfig } from '@/lib/config';
-import { GEMINI_MODEL } from '@/lib/ai/models';
+import { GEMINI_MODEL, THINKING, inlineFilePart } from '@/lib/ai/models';
 import { verifyUserAuth, handleApiError } from '@/lib/apiMiddleware';
 import { siteConfig } from '@/lib/siteConfig';
 
@@ -143,12 +143,7 @@ ${promptText ? `# 特定優化指令\n${promptText}\n` : ''}
         const buffer = Buffer.from(arrayBuffer);
         const base64Data = buffer.toString('base64');
         
-        parts.push({
-          inlineData: {
-            data: base64Data,
-            mimeType: file.type
-          }
-        });
+        parts.push(inlineFilePart(file.type, base64Data));
       }
     }
 
@@ -156,7 +151,7 @@ ${promptText ? `# 特定優化指令\n${promptText}\n` : ''}
     const result = await ai.models.generateContent({
       model: GEMINI_MODEL,
       contents: [{ parts }],
-      config: { responseMimeType: 'application/json' },
+      config: { responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: THINKING.authoring } },
     });
     const text = (result.text || '').trim();
     if (!text) {

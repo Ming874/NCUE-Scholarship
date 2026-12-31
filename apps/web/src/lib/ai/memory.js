@@ -11,7 +11,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { supabaseServer } from '../supabase/server';
 import { getSystemConfig } from '../config';
-import { GEMINI_MODEL } from './models';
+import { GEMINI_MODEL, THINKING } from './models';
 
 // 與 /api/users/background（個資頁手動編輯）相同的長度上限
 export const BACKGROUND_MAX = 1000;
@@ -89,7 +89,7 @@ ${toBullets(items)}`;
         const res = await ai.models.generateContent({
             model: MEMORY_MODEL,
             contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            config: { temperature: 0.1 },
+            config: { thinkingConfig: { thinkingLevel: THINKING.utility } },
         });
         const text = (res.text || '').trim();
         // 明顯不合格（空白／超長／短於原文一半 = 疑似刪掉既有內容）就退回保底合併
@@ -223,7 +223,7 @@ ${toBullets(items)}`;
         const res = await ai.models.generateContent({
             model: MEMORY_MODEL,
             contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            config: { temperature: 0.1 },
+            config: { thinkingConfig: { thinkingLevel: THINKING.utility } },
         });
         const text = (res.text || '').trim();
         if (!text) return null;

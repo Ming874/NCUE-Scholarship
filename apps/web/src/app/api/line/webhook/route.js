@@ -7,7 +7,7 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import { supabaseServer } from '@/lib/supabase/server';
 import { getSystemConfig } from '@/lib/config';
-import { getLineConfig, verifyLineSignature, replyMessage, pushMessage, getLineProfile, downloadLineContent, sanitizeLineUserId } from '@/lib/line';
+import { getLineConfig, verifyLineSignature, replyMessage, pushMessage, startLoadingAnimation, getLineProfile, downloadLineContent, sanitizeLineUserId } from '@/lib/line';
 import { runScholarshipAgentText } from '@/lib/ai/agent';
 import { resolveGeminiKeyForUser } from '@/lib/ai/userKey';
 import { siteConfig } from '@/lib/siteConfig';
@@ -245,6 +245,9 @@ async function handleAiReply(lineUserId, replyToken, boundUserId = null) {
         }
         userApiKey = keyResult.source === 'platform' ? null : keyResult.apiKey;
     }
+
+    // AI 回覆需要數秒到數十秒，先讓使用者看到「輸入中」；失敗不影響回覆
+    startLoadingAnimation(lineUserId, 30).catch(e => console.warn('[LINE Webhook] Loading animation failed:', e.message));
 
     const answer = await runScholarshipAgentText({ messages: history, channel: 'line', userId: boundUserId, userContext, apiKey: userApiKey });
     if (!answer) return;
