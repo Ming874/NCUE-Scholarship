@@ -23,7 +23,7 @@
     "prepare": "npm run core:build"
   },
   "devDependencies": {
-    "nativewind": "^4.2.6",
+    "nativewind": "^4.2.7",
     "tailwindcss": "^3.4.19"
   }
 }
