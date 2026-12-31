@@ -96,6 +96,14 @@ export async function pushMessage(lineUserId, texts, opts = {}) {
 }
 
 /**
+ * 顯示「輸入中」動畫（僅一對一聊天有效，送出訊息後自動消失）。
+ * seconds 需為 5～60 且為 5 的倍數。
+ */
+export async function startLoadingAnimation(lineUserId, seconds = 30, opts = {}) {
+    return lineApiFetch('/chat/loading/start', { body: { chatId: lineUserId, loadingSeconds: seconds }, ...opts });
+}
+
+/**
  * 取得使用者公開資料（顯示名稱、頭像）。取不到時回傳 null。
  */
 export async function getLineProfile(lineUserId, opts = {}) {

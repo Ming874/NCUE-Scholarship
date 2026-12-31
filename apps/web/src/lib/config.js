@@ -1,5 +1,15 @@
 import { supabaseServer } from './supabase/server';
 
+// 設定值短暫快取：一次 AI 對話會讀好幾次 GEMINI_API_KEY 等設定，原本每次都查一次 DB。
+// 後台修改走 /api/admin/settings 或 setSystemConfig 時會立即失效；直接改 DB 最慢 30 秒生效。
+const CONFIG_TTL_MS = 30_000;
+const configCache = new Map(); // key -> { value, expires }
+
+export function invalidateSystemConfig(key) {
+  if (key) configCache.delete(key);
+  else configCache.clear();
+}
+
 /**
  * Retrieves a system configuration value.
  * Priority: Database (system_settings) -> Environment Variable (process.env)
@@ -8,6 +18,14 @@ import { supabaseServer } from './supabase/server';
  * @returns {Promise<string|null>} The configuration value
  */
 export async function getSystemConfig(key) {
+  const cached = configCache.get(key);
+  if (cached && cached.expires > Date.now()) return cached.value;
+  const value = await readSystemConfig(key);
+  configCache.set(key, { value, expires: Date.now() + CONFIG_TTL_MS });
+  return value;
+}
+
+async function readSystemConfig(key) {
   try {
     // 1. Try fetching from Database
     // We use supabaseServer (Service Role) to bypass RLS, ensuring we can read settings even if the user context is normal.
@@ -46,6 +64,7 @@ export async function setSystemConfig(key, value) {
     const { error } = await supabaseServer
       .from('system_settings')
       .upsert({ key, value: String(value) }, { onConflict: 'key' });
+    invalidateSystemConfig(key);
     return !error;
   } catch (err) {
     console.warn(`[Config] Failed to set ${key}:`, err.message);

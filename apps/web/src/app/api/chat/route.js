@@ -5,7 +5,7 @@ import { verifyUserAuth, checkRateLimit, handleApiError } from '@/lib/apiMiddlew
 import { supabaseServer as supabase } from '@/lib/supabase/server'
 import { getSystemConfig } from '@/lib/config'
 import { runScholarshipAgent } from '@/lib/ai/agent'
-import { GEMINI_MODEL } from '@/lib/ai/models'
+import { GEMINI_MODEL, THINKING, inlineFilePart } from '@/lib/ai/models'
 import { resolveGeminiKeyForUser } from '@/lib/ai/userKey'
 import { buildReviewContext } from '@/lib/ai/reviewGuide'
 
@@ -96,9 +96,11 @@ export async function POST(request) {
                     const extract = () => extractorAi.models.generateContent({
                         model: GEMINI_MODEL,
                         contents: [{ parts: [
-                            { inlineData: { mimeType: attachment.mimeType, data: attachment.data } },
+                            inlineFilePart(attachment.mimeType, attachment.data),
                             { text: '請將此文件內容完整轉為純文字，保留段落與條列結構；不要加入任何評論或摘要。' },
                         ] }],
+                        // 純轉錄不需推理；未指定時 Helium 會用 high 思考，大檔要多等數十秒
+                        config: { thinkingConfig: { thinkingLevel: THINKING.utility } },
                     });
                     let r;
                     try {
@@ -136,49 +138,46 @@ export async function POST(request) {
             !!reviewAnnouncementId ||
             !!attachment?.data ||
             (body.mode !== 'general' && REVIEW_INTENT.test(userMessage));
-        let reviewContext = '';
-        if (isReviewMode) {
-            let kb = null;
-            if (reviewAnnouncementId) {
-                const { data } = await supabase
-                    .from('ai_knowledge').select('title, content')
-                    .eq('announcement_id', reviewAnnouncementId).maybeSingle();
-                kb = data;
-            }
-            reviewContext = buildReviewContext({
-                announcementTitle: kb?.title || '',
-                announcementContent: kb?.content || '',
-                userText: userMessage,
-            });
-        }
+        // 以下三項查詢彼此獨立，並行執行以縮短首字延遲（原本依序等待約 5 次 DB 往返）
+        const loadReviewKnowledge = async () => {
+            if (!isReviewMode || !reviewAnnouncementId) return null;
+            const { data } = await supabase
+                .from('ai_knowledge').select('title, content')
+                .eq('announcement_id', reviewAnnouncementId).maybeSingle();
+            return data;
+        };
 
         // 使用者自填的 AI 背景資料（個資管理），隨每次對話帶入避免重複自我介紹
-        let userBackground = '';
-        try {
-            const { data: prof } = await supabase
-                .from('profiles').select('ai_background').eq('id', userId).maybeSingle();
-            userBackground = prof?.ai_background || '';
-        } catch { /* 欄位未建立時靜默略過 */ }
+        const loadUserBackground = async () => {
+            try {
+                const { data: prof } = await supabase
+                    .from('profiles').select('ai_background').eq('id', userId).maybeSingle();
+                return prof?.ai_background || '';
+            } catch { return ''; /* 欄位未建立時靜默略過 */ }
+        };
 
         // 已綁定 LINE 的使用者：帶入其 LINE 近期對話作為前情上下文（跨渠道連續理解）
-        try {
-            const { data: lineUser } = await supabase
-                .from('line_users')
-                .select('line_user_id')
-                .eq('bound_user_id', userId)
-                .maybeSingle();
-
-            if (lineUser?.line_user_id) {
-                // 使用者按過「清除紀錄」→ 只帶入標記時間之後的 LINE 對話
-                const { data: marker } = await supabase
-                    .from('chat_history')
-                    .select('timestamp')
-                    .eq('user_id', userId)
-                    .eq('role', 'system')
-                    .eq('message_content', '__HISTORY_CLEARED__')
-                    .order('timestamp', { ascending: false })
-                    .limit(1)
-                    .maybeSingle();
+        const loadLineHistory = async () => {
+            try {
+                // 綁定查詢與「清除紀錄」標記互不相依，一起查
+                const [{ data: lineUser }, { data: marker }] = await Promise.all([
+                    supabase
+                        .from('line_users')
+                        .select('line_user_id')
+                        .eq('bound_user_id', userId)
+                        .maybeSingle(),
+                    // 使用者按過「清除紀錄」→ 只帶入標記時間之後的 LINE 對話
+                    supabase
+                        .from('chat_history')
+                        .select('timestamp')
+                        .eq('user_id', userId)
+                        .eq('role', 'system')
+                        .eq('message_content', '__HISTORY_CLEARED__')
+                        .order('timestamp', { ascending: false })
+                        .limit(1)
+                        .maybeSingle(),
+                ]);
+                if (!lineUser?.line_user_id) return [];
 
                 let lineRecentQuery = supabase
                     .from('line_messages')
@@ -191,21 +190,37 @@ export async function POST(request) {
 
                 const { data: lineRecent } = await lineRecentQuery;
 
-                const lineHistory = (lineRecent || [])
+                return (lineRecent || [])
                     .reverse()
                     .filter(msg => msg.content)
                     .map(msg => ({ role: msg.role === 'user' ? 'user' : 'assistant', content: msg.content }));
-
-                if (lineHistory.length > 0) {
-                    history = [
-                        ...lineHistory,
-                        { role: 'assistant', content: '（以上為該使用者先前在 LINE 官方帳號的對話紀錄，供理解背景與偏好；以下為目前網頁版的對話。）' },
-                        ...history,
-                    ];
-                }
+            } catch (e) {
+                console.warn('[Chat] Failed to load bound LINE history:', e.message);
+                return [];
             }
-        } catch (e) {
-            console.warn('[Chat] Failed to load bound LINE history:', e.message);
+        };
+
+        const [kb, userBackground, lineHistory] = await Promise.all([
+            loadReviewKnowledge(),
+            loadUserBackground(),
+            loadLineHistory(),
+        ]);
+
+        let reviewContext = '';
+        if (isReviewMode) {
+            reviewContext = buildReviewContext({
+                announcementTitle: kb?.title || '',
+                announcementContent: kb?.content || '',
+                userText: userMessage,
+            });
+        }
+
+        if (lineHistory.length > 0) {
+            history = [
+                ...lineHistory,
+                { role: 'assistant', content: '（以上為該使用者先前在 LINE 官方帳號的對話紀錄，供理解背景與偏好；以下為目前網頁版的對話。）' },
+                ...history,
+            ];
         }
 
         const encoder = new TextEncoder();

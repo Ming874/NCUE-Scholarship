@@ -34,11 +34,12 @@ export const metadata = {
 	},
 	icons: {
 		icon: [
-			{ url: '/favicon.ico', sizes: '16x16 32x32', type: 'image/x-icon' },
-			{ url: '/logo.png', sizes: '192x192', type: 'image/png' }
+			{ url: '/favicon.ico', sizes: '16x16 32x32 48x48', type: 'image/x-icon' },
+			{ url: '/brand/ncue-emblem.svg', type: 'image/svg+xml' },
+			{ url: '/logo.png', sizes: '512x512', type: 'image/png' }
 		],
 		shortcut: '/favicon.ico',
-		apple: { url: '/maskable_icon.png', sizes: '180x180', type: 'image/png' }
+		apple: { url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }
 	},
 	openGraph: {
 		type: 'website',

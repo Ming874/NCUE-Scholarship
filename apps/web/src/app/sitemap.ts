@@ -1,6 +1,9 @@
 import { supabaseServer } from '@/lib/supabase/server';
 import { siteConfig } from '@/lib/siteConfig';
 
+// 每次請求時產生：靜態預渲染會把 sitemap 凍結在建置當下，新公告要等下次部署才會出現
+export const dynamic = 'force-dynamic';
+
 export default async function sitemap() {
   const baseUrl = siteConfig.url;
 

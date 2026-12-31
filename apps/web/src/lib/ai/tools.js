@@ -64,7 +64,7 @@ function deadlineStatus(endDate, today) {
 export const toolDeclarations = [
     {
         name: 'search_scholarships',
-        description: '以關鍵字搜尋獎學金公告知識庫。回答任何具體獎學金問題前必須先呼叫此工具。可一次提供多個關鍵字（同義詞、簡稱）提高命中率，例如 ["低收入戶", "清寒"]。',
+        description: '以關鍵字搜尋獎學金公告知識庫。回答任何具體獎學金問題前必須先呼叫此工具。可一次提供多個關鍵字（同義詞、簡稱）提高命中率，例如 ["低收入戶", "清寒"]。前 3 筆附公告內容，其餘只附摘錄（excerpt）；需要其餘公告的完整資格、附件時再呼叫 get_scholarship_details。',
         parameters: {
             type: Type.OBJECT,
             properties: {
@@ -300,6 +300,23 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
     }
 }
 
+// 搜尋結果瘦身：8 筆全文平均約 3 萬字，之後每一輪都要整段重送給模型。
+// 前幾筆（最相關）保留內容，其餘只附關鍵字附近的摘錄，需要時再以 get_scholarship_details 取全文。
+const SEARCH_FULL_RESULTS = 3;
+const SEARCH_CONTENT_MAX = 5000;
+const SEARCH_EXCERPT_MAX = 400;
+
+function excerptAround(content, keywords) {
+    const text = String(content || '');
+    const hit = keywords.map(k => text.indexOf(k)).filter(i => i >= 0).sort((a, b) => a - b)[0];
+    // 沒命中關鍵字（語意檢索結果）就從「摘要內容」開始取，略過固定欄位
+    const start = hit !== undefined
+        ? Math.max(0, hit - 120)
+        : Math.max(0, text.indexOf('摘要內容:'));
+    const slice = text.slice(start, start + SEARCH_EXCERPT_MAX).trim();
+    return `${start > 0 ? '…' : ''}${slice}${start + SEARCH_EXCERPT_MAX < text.length ? '…' : ''}`;
+}
+
 const executors = {
     async search_scholarships({ keywords }, context = {}) {
         const rows = await searchKnowledge(keywords, { limit: 8, apiKey: context.apiKey || null });
@@ -307,16 +324,23 @@ const executors = {
             return { found: 0, message: '知識庫中找不到符合的公告，可換其他關鍵字重試，或告知使用者目前無相關公告。' };
         }
         const today = todayInTaipei();
+        const terms = (Array.isArray(keywords) ? keywords : [keywords]).map(k => String(k || '').trim()).filter(Boolean);
         return {
             found: rows.length,
-            results: rows.map(row => ({
-                announcement_id: row.announcement_id,
-                title: row.title,
-                category: row.metadata?.category || '未分類',
-                application_end_date: row.metadata?.application_end_date || null,
-                status: deadlineStatus(row.metadata?.application_end_date, today),
-                content: row.content,
-            })),
+            results: rows.map((row, i) => {
+                const base = {
+                    announcement_id: row.announcement_id,
+                    title: row.title,
+                    category: row.metadata?.category || '未分類',
+                    application_end_date: row.metadata?.application_end_date || null,
+                    status: deadlineStatus(row.metadata?.application_end_date, today),
+                };
+                if (i >= SEARCH_FULL_RESULTS) return { ...base, excerpt: excerptAround(row.content, terms) };
+                const content = String(row.content || '');
+                return content.length > SEARCH_CONTENT_MAX
+                    ? { ...base, content: content.slice(0, SEARCH_CONTENT_MAX), content_truncated: true }
+                    : { ...base, content };
+            }),
         };
     },
 

@@ -1,0 +1,19 @@
+# 建置內容只需要 package*.json、apps/web、packages/core；其餘排除以縮小 context、避免密鑰進入映像
+**/node_modules
+**/.next
+**/dist
+**/.env
+**/.env.*
+!**/.env.template
+!**/.env.example
+.git
+.github
+backups
+docs
+deploy
+apps/mobile/*
+!apps/mobile/package.json
+apps/web/public/storage/**
+!apps/web/public/storage/attachments/.gitkeep
+apps/web/restart.log
+**/*.log

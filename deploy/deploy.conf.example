@@ -1,0 +1,22 @@
+# 複製為 deploy.conf（與 ncue-deploy.sh、compose.yml 放在同一目錄），權限 600
+IMAGE_REPO=ghcr.io/ming874/ncue-scholarship-web
+CHANNEL=main
+
+# 公告附件與 LINE 圖片的實體目錄（掛載到容器的 public/storage）
+# 切換初期沿用舊位置即可，不必搬檔：
+STORAGE_DIR=/var/www/html/NCUE-Scholarship/apps/web/public/storage
+# 目錄重整後：
+# STORAGE_DIR=/srv/apps/ncue-scholarship/storage
+
+# 主機上對應的連接埠（nginx upstream nextjs 指向 127.0.0.1:3000）
+WEB_PORT=3000
+
+# 上線前要回 200 的路徑（/ 會經由 Supabase 讀公告，可驗證環境變數與資料庫連線）
+SMOKE_PATHS="/api/health /"
+
+# 從 PM2 自動切換：第一次部署時先停 PM2；成功就移除 PM2 程序，失敗就把 PM2 開回來。切換完成後可留空
+PM2_APP=ncue-scholarship
+PM2_BIN=/home/mingchen4865/.nvm/versions/node/v22.23.4/bin/pm2
+
+# 部署成功／失敗通知（可留空）
+DISCORD_WEBHOOK_URL=

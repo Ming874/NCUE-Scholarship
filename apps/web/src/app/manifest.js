@@ -23,19 +23,13 @@ export default function manifest() {
         type: 'image/x-icon',
       },
       {
-        src: '/maskable_icon.png',
-        sizes: '192x192',
-        type: 'image/png',
+        src: '/brand/ncue-emblem.svg',
+        sizes: 'any',
+        type: 'image/svg+xml',
         purpose: 'any',
       },
       {
-        src: '/maskable_icon.png',
-        sizes: '192x192',
-        type: 'image/png',
-        purpose: 'maskable',
-      },
-      {
-        src: '/maskable_icon.png',
+        src: '/logo.png',
         sizes: '512x512',
         type: 'image/png',
         purpose: 'any',
@@ -53,7 +47,7 @@ export default function manifest() {
         short_name: 'AI 助理',
         description: '立即諮詢獎學金相關問題',
         url: '/ai-assistant',
-        icons: [{ src: '/maskable_icon.png', sizes: '192x192' }]
+        icons: [{ src: '/logo.png', sizes: '512x512', type: 'image/png' }]
       }
     ],
     prefer_related_applications: false

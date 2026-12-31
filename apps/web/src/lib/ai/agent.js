@@ -13,7 +13,7 @@ import { GoogleGenAI } from '@google/genai';
 import { getSystemConfig } from '../config';
 import { siteConfig } from '../siteConfig';
 import { toolDeclarations, executeTool, describeToolCall } from './tools';
-import { GEMINI_MODEL } from './models';
+import { GEMINI_MODEL, THINKING } from './models';
 
 export { GEMINI_MODEL };
 
@@ -23,8 +23,10 @@ function buildSystemPrompt(channel) {
     const appUrl = siteConfig.url;
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date());
 
+    // 日期放在提示詞最後：前段（規則＋格式）每天都相同，Helium 的隱式快取才能命中
+    const dateLine = `\n\n## 當下資訊\n今天日期：${today}（台北時區）。`;
+
     const base = `你是「${siteConfig.name}」的 AI 獎學金助理，親切、專業、值得信賴。
-今天日期：${today}（台北時區）。
 
 ## 核心規則
 1. 回答任何具體獎學金問題前，必須先使用工具查詢知識庫，嚴禁憑空編造獎學金資訊。
@@ -63,7 +65,7 @@ function buildSystemPrompt(channel) {
 - 提議加入記憶庫時，逐項列出要記住的內容並引導使用者回覆「同意」；收到明確同意後才呼叫 save_to_memory（confirmed=true）。
 - 取消訂閱、刪除記憶同樣先列出項目，引導使用者回覆「確認」後才呼叫工具。
 - 比較公告與申請表預填請用「•」條列（LINE 無法顯示表格）；日曆連結直接貼完整網址。
-- 結尾可提醒：詳細資訊與更多公告請至獎助學金資訊平台 ${appUrl}`;
+- 結尾可提醒：詳細資訊與更多公告請至獎助學金資訊平台 ${appUrl}${dateLine}`;
     }
 
     return `${base}
@@ -78,8 +80,15 @@ function buildSystemPrompt(channel) {
 - 當你建議把使用者的背景資料加入記憶庫時，在回答最後一行加上標記：[MEMORY_CONFIRM:項目1|項目2]（最多 6 項，以 | 分隔；項目內不可出現 |、[、]）。介面會顯示「加入記憶庫」按鈕，由使用者點擊同意——加上標記後就不要再呼叫 save_to_memory，除非使用者以文字明確同意。
 - 取消訂閱、刪除記憶沒有按鈕：以文字列出項目並請使用者回覆「確認」，收到後才呼叫工具。
 - 比較公告與申請表預填請用 <table> 呈現；截止日程依日期分組，每筆附 <a target="_blank"> 的「加入 Google 日曆」連結。
-- 連結一律使用 target="_blank"。`;
+- 連結一律使用 target="_blank"。${dateLine}`;
 }
+
+// 歷史中的助理回覆結尾附有免責聲明：模型看到後會照抄（加上系統再附一次就重複），每輪重送也浪費 token。
+// [ANNOUNCEMENT_CARD:…] 等標記保留：裡面的公告 ID 讓模型能直接追問「第二則的資格」而不必重新搜尋。
+const HISTORY_NOISE = [
+    /\n*\(此內容由 AI 獎學金助理生成[^)]*\)\s*$/,
+    /\n*———\n※ 此為 AI 自動回覆[^\n]*\s*$/,
+];
 
 /**
  * 將前端/資料庫的訊息歷史轉為 Gemini contents。
@@ -93,8 +102,9 @@ export function toGeminiContents(messages = []) {
             else if (Array.isArray(msg.content)) text = msg.content.find(p => p.type === 'text')?.text || '';
             else if (Array.isArray(msg.parts)) text = msg.parts.find(p => p.type === 'text')?.text || '';
             else if (typeof msg.message_content === 'string') text = msg.message_content;
-            if (!text.trim()) return null;
             const role = msg.role === 'user' ? 'user' : 'model';
+            if (role === 'model') text = HISTORY_NOISE.reduce((t, re) => t.replace(re, ''), text).trim();
+            if (!text.trim()) return null;
             return { role, parts: [{ text: text.slice(0, 8000) }] };
         })
         .filter(Boolean)
@@ -103,11 +113,13 @@ export function toGeminiContents(messages = []) {
 
 let thinkingSupported = true; // 模型若不支援 thinkingConfig，退回一般模式（僅記憶於本程序）
 
-async function streamGenerate(ai, { contents, systemInstruction }) {
+async function streamGenerate(ai, { contents, systemInstruction, channel, finalRound }) {
     const baseConfig = {
         systemInstruction,
+        // 工具宣告每輪都送（含最後一輪），提示詞前綴才維持一致、可命中隱式快取
         tools: [{ functionDeclarations: toolDeclarations }],
-        temperature: 0.3,
+        // 最後一輪禁止再呼叫工具，強制模型以手上資訊作答，避免整輪耗盡後回覆空白
+        ...(finalRound ? { toolConfig: { functionCallingConfig: { mode: 'NONE' } } } : {}),
     };
 
     if (thinkingSupported) {
@@ -115,11 +127,18 @@ async function streamGenerate(ai, { contents, systemInstruction }) {
             return await ai.models.generateContentStream({
                 model: GEMINI_MODEL,
                 contents,
-                config: { ...baseConfig, thinkingConfig: { includeThoughts: true } },
+                config: {
+                    ...baseConfig,
+                    thinkingConfig: {
+                        thinkingLevel: channel === 'line' ? THINKING.line : THINKING.chat,
+                        // 思考摘要只有網頁會顯示；LINE 不需要
+                        includeThoughts: channel !== 'line',
+                    },
+                },
             });
         } catch (error) {
             // 僅在確定是 thinkingConfig 不支援時降級；其他錯誤（如 thought_signature 缺失）原樣拋出
-            if (/thinking_?config|includeThoughts/i.test(error?.message || '')) {
+            if (/thinking_?(config|level)|includeThoughts/i.test(error?.message || '')) {
                 console.warn('[AIAgent] thinkingConfig not supported, falling back:', error.message);
                 thinkingSupported = false;
             } else {
@@ -157,6 +176,9 @@ const TOOL_CALL_LIMITS = {
     get_profile_prefill: 1,
 };
 
+// 會寫入資料的工具依序執行：例如同一輪兩次 save_to_memory 並行時，會各自讀取舊內容再覆寫而互相蓋掉
+const SERIAL_TOOLS = new Set(['save_to_memory', 'forget_memory', 'subscribe_announcement', 'cancel_subscription', 'report_knowledge_gap']);
+
 export async function runScholarshipAgent({ messages, channel = 'web', userId = null, userContext = '', apiKey: keyOverride = null, onText = () => {}, onThought = () => {}, onToolEvent = () => {} }) {
     const apiKey = keyOverride || await getSystemConfig('GEMINI_API_KEY');
     if (!apiKey) throw new Error('缺少 GEMINI_API_KEY 設定');
@@ -175,7 +197,7 @@ export async function runScholarshipAgent({ messages, channel = 'web', userId = 
     const toolCallCounts = {};
 
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-        const stream = await streamGenerate(ai, { contents, systemInstruction });
+        const stream = await streamGenerate(ai, { contents, systemInstruction, channel, finalRound: round === MAX_TOOL_ROUNDS });
 
         const functionCalls = [];
         const modelParts = [];
@@ -208,8 +230,17 @@ export async function runScholarshipAgent({ messages, channel = 'web', userId = 
         // 將模型回合 + 工具結果回填，進入下一輪
         contents.push({ role: 'model', parts: modelParts.length > 0 ? modelParts : functionCalls.map(fc => ({ functionCall: fc })) });
 
-        const responseParts = [];
-        for (const call of functionCalls) {
+        // 同一輪的多個唯讀工具並行執行（例如同時查公告與 FAQ），回填順序與呼叫順序一致。
+        // 次數上限在啟動前依呼叫順序先算好，並行不影響額度判定。
+        let writeChain = Promise.resolve();
+        const runTool = (call) => {
+            const exec = () => executeTool(call.name, call.args || {}, { userId, channel, apiKey });
+            if (!SERIAL_TOOLS.has(call.name)) return exec();
+            const run = writeChain.then(exec);
+            writeChain = run.catch(() => {});
+            return run;
+        };
+        const responseParts = await Promise.all(functionCalls.map(async (call) => {
             const label = describeToolCall(call.name, call.args);
             onToolEvent({ name: call.name, label, status: 'running' });
 
@@ -218,12 +249,12 @@ export async function runScholarshipAgent({ messages, channel = 'web', userId = 
             const cap = TOOL_CALL_LIMITS[call.name];
             const result = (cap && toolCallCounts[call.name] > cap)
                 ? { error: `已達本輪「${call.name}」使用上限（${cap} 次），請以目前掌握的資訊回答。` }
-                : await executeTool(call.name, call.args || {}, { userId, channel, apiKey });
+                : await runTool(call);
             const summary = Array.isArray(result) ? `${result.length} 筆結果`
                 : (typeof result === 'string' && result.startsWith('找不到')) ? '無結果' : '完成';
             onToolEvent({ name: call.name, label, status: 'done', summary });
-            responseParts.push({ functionResponse: { name: call.name, response: { result } } });
-        }
+            return { functionResponse: { name: call.name, response: { result } } };
+        }));
         contents.push({ role: 'user', parts: responseParts });
     }
 

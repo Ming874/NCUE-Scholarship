@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'node:url';
+
 /** @type {import('next').NextConfig} */
 const SECURITY_HEADERS = [
     // 防點擊劫持：只允許本站把頁面嵌入 iframe
@@ -12,6 +14,11 @@ const SECURITY_HEADERS = [
 const nextConfig = {
     poweredByHeader: false,
 
+    // 容器映像使用 standalone 輸出（只含執行所需檔案）；PM2 的 next start 流程不設此變數，維持原樣
+    ...(process.env.NEXT_OUTPUT_STANDALONE === '1' ? { output: 'standalone' } : {}),
+    // monorepo：追蹤相依時以 repo 根目錄為基準，@ncue/core 等 workspace 套件才會被打包進去
+    outputFileTracingRoot: fileURLToPath(new URL('../../', import.meta.url)),
+
     // 允許開發時外部網域存取
     allowedDevOrigins: [
         '10.21.44.243',
@@ -25,12 +32,22 @@ const nextConfig = {
     async headers() {
         return [
             {
-                // 為靜態資源設置長效快取 (1年)
-                source: '/(logo.png|banner.jpg|favicon.ico|fonts/.*)',
+                // 字型內容不會變，可長效快取 (1年)
+                source: '/fonts/:path*',
                 headers: [
                     {
                         key: 'Cache-Control',
                         value: 'public, max-age=31536000, immutable',
+                    },
+                ],
+            },
+            {
+                // 品牌圖檔網址不含雜湊，換圖時必須能更新：快取 1 天，過期後背景更新
+                source: '/(logo.png|favicon.ico|maskable_icon.png|apple-touch-icon.png|brand/.*)',
+                headers: [
+                    {
+                        key: 'Cache-Control',
+                        value: 'public, max-age=86400, stale-while-revalidate=604800',
                     },
                 ],
             },

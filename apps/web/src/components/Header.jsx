@@ -6,7 +6,7 @@ import { Download, Smartphone, Clock, RefreshCw, AlertTriangle, X } from 'lucide
 import { useState, forwardRef, useEffect, useRef, createContext } from "react";
 import { usePathname } from 'next/navigation';
 import { useAuth } from "@/hooks/useAuth";
-import logo from "@/app/assets/logo.png";
+import logo from "@/app/assets/ncue-emblem.svg";
 import ThemeToggle from "@/components/ui/ThemeToggle";
 import { siteConfig } from "@/lib/siteConfig";
 import { motion, AnimatePresence } from "framer-motion";
@@ -15,7 +15,7 @@ export const HeaderContext = createContext({ isHeaderVisible: true });
 
 const LogoTitle = ({ isMenuOpen, isOverDark, closeMenu }) => (
 	<Link href="/" className="flex items-center space-x-3 focus:outline-none p-1" aria-label="回到首頁" onClick={closeMenu}>
-		<Image src={logo} alt="NCUE Logo" width={52} height={52} className="h-10 w-10 sm:h-12 sm:w-12 rounded-full" priority />
+		<Image src={logo} alt="NCUE Logo" width={52} height={52} className="h-10 w-10 sm:h-12 sm:w-12" priority unoptimized />
 		<div
 			className="font-bold text-base sm:text-lg whitespace-nowrap transition-colors duration-300"
 			style={{ color: isMenuOpen && isOverDark ? 'var(--primary-light)' : 'var(--primary)' }}
