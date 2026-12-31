@@ -9,7 +9,7 @@
     "lint": "next lint"
   },
   "dependencies": {
-    "@fontsource/noto-sans-tc": "^5.2.6",
+    "@fontsource/noto-sans-tc": "^6.0.0",
     "@google-cloud/bigquery": "^8.1.1",
     "@google-cloud/monitoring": "^5.3.1",
     "@google/genai": "^3.12.0",
