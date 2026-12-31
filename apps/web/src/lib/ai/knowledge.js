@@ -14,7 +14,8 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { GoogleGenAI } from '@google/genai';
-import { supabaseServer } from '../supabase/server';
+import { jsonArrayFrom } from 'kysely/helpers/postgres';
+import { db, sql, attempt, upsert, jsonb, vector, escapeLike } from '../db';
 import { getSystemConfig } from '../config';
 import { GEMINI_MODEL, THINKING, inlineFilePart } from './models';
 
@@ -188,12 +189,23 @@ async function buildKnowledgeRow(announcement) {
 
 /** upsert 知識條目，若因 embedding 欄位不存在而失敗，去掉向量重試（相容未套用 migration） */
 async function upsertKnowledgeRow(row) {
-    let { error } = await supabaseServer.from('ai_knowledge').upsert(row, { onConflict: 'announcement_id' });
+    const toDb = (r) => ({ ...r, metadata: jsonb(r.metadata), ...(r.embedding ? { embedding: vector(r.embedding) } : {}) });
+    let { error } = await attempt(upsert('ai_knowledge', toDb(row), 'announcement_id').execute());
     if (error && row.embedding && /embedding|column|vector/i.test(error.message || '')) {
         const { embedding, ...rest } = row;
-        ({ error } = await supabaseServer.from('ai_knowledge').upsert(rest, { onConflict: 'announcement_id' }));
+        ({ error } = await attempt(upsert('ai_knowledge', toDb(rest), 'announcement_id').execute()));
     }
     return error;
+}
+
+/** 公告連同附件（對應原本 PostgREST 的 select('*, attachments(*)')） */
+function selectAnnouncementsWithAttachments() {
+    return db
+        .selectFrom('announcements')
+        .selectAll('announcements')
+        .select((eb) => jsonArrayFrom(
+            eb.selectFrom('attachments').selectAll().whereRef('attachments.announcement_id', '=', 'announcements.id'),
+        ).as('attachments'));
 }
 
 /**
@@ -202,11 +214,9 @@ async function upsertKnowledgeRow(row) {
  * - 公告不存在或已下架 → 移除知識條目
  */
 export async function syncAnnouncementKnowledge(announcementId) {
-    const { data: announcement, error } = await supabaseServer
-        .from('announcements')
-        .select('*, attachments(*)')
-        .eq('id', announcementId)
-        .maybeSingle();
+    const { data: announcement, error } = await attempt(
+        selectAnnouncementsWithAttachments().where('announcements.id', '=', announcementId).executeTakeFirst(),
+    );
 
     if (error) {
         console.error('[AIKnowledge] Fetch failed:', error);
@@ -214,10 +224,9 @@ export async function syncAnnouncementKnowledge(announcementId) {
     }
 
     if (!announcement || !announcement.is_active) {
-        const { error: delError } = await supabaseServer
-            .from('ai_knowledge')
-            .delete()
-            .eq('announcement_id', announcementId);
+        const { error: delError } = await attempt(
+            db.deleteFrom('ai_knowledge').where('announcement_id', '=', announcementId).execute(),
+        );
         if (delError) {
             console.error('[AIKnowledge] Delete failed:', delError);
             return { success: false, error: delError.message };
@@ -240,19 +249,18 @@ export async function syncAnnouncementKnowledge(announcementId) {
  * 2. 移除知識庫中已不存在 / 已下架公告的條目 → 知識庫不會越來越大
  */
 export async function reconcileKnowledge({ force = false } = {}) {
-    const { data: announcements, error: annError } = await supabaseServer
-        .from('announcements')
-        .select('*, attachments(*)')
-        .eq('is_active', true);
+    const { data: announcements, error: annError } = await attempt(
+        selectAnnouncementsWithAttachments().where('announcements.is_active', '=', true).execute(),
+    );
 
     if (annError) return { success: false, error: annError.message };
 
     const activeIds = new Set((announcements || []).map(a => a.id));
 
     // 既有知識條目的更新時間：未變更的公告直接跳過，避免重複重建（含 PDF 抽取成本）
-    const { data: existingRows } = await supabaseServer
-        .from('ai_knowledge')
-        .select('announcement_id, updated_at');
+    const { data: existingRows } = await attempt(
+        db.selectFrom('ai_knowledge').select(['announcement_id', 'updated_at']).execute(),
+    );
     const existingMap = new Map((existingRows || []).map(r => [r.announcement_id, r.updated_at]));
 
     // 1. Upsert active announcements（增量：知識條目比公告新 → 跳過）
@@ -276,39 +284,42 @@ export async function reconcileKnowledge({ force = false } = {}) {
     // 1b. 內容未變但缺向量的條目補上 embedding（例如同步當下 embedding API 失敗）：
     //     上面的增量判斷會一直跳過它們，不補的話這些公告永遠只能被關鍵字搜到
     let embedded = 0;
-    const { data: missingVec, error: mvError } = await supabaseServer
-        .from('ai_knowledge')
-        .select('announcement_id, title, content')
-        .is('embedding', null)
-        .limit(100);
+    const { data: missingVec, error: mvError } = await attempt(
+        db.selectFrom('ai_knowledge')
+            .select(['announcement_id', 'title', 'content'])
+            .where('embedding', 'is', null)
+            .limit(100)
+            .execute(),
+    );
     if (!mvError) {
         for (const row of missingVec || []) {
             if (!activeIds.has(row.announcement_id)) continue;
             const vec = await embedText(`${row.title}\n${row.content}`, 'RETRIEVAL_DOCUMENT');
             if (!vec) break; // 金鑰／額度問題時不要整批重試
-            const { error } = await supabaseServer
-                .from('ai_knowledge')
-                .update({ embedding: vec })
-                .eq('announcement_id', row.announcement_id);
+            const { error } = await attempt(
+                db.updateTable('ai_knowledge')
+                    .set({ embedding: vector(vec) })
+                    .where('announcement_id', '=', row.announcement_id)
+                    .execute(),
+            );
             if (!error) embedded++;
         }
     }
 
     // 2. Remove stale entries (deleted or unpublished announcements)
     let removed = 0;
-    const { data: knowledgeRows, error: kError } = await supabaseServer
-        .from('ai_knowledge')
-        .select('id, announcement_id');
+    const { data: knowledgeRows, error: kError } = await attempt(
+        db.selectFrom('ai_knowledge').select(['id', 'announcement_id']).execute(),
+    );
 
     if (!kError && knowledgeRows?.length > 0) {
         const staleIds = knowledgeRows
             .filter(row => !activeIds.has(row.announcement_id))
             .map(row => row.id);
         if (staleIds.length > 0) {
-            const { error: delError } = await supabaseServer
-                .from('ai_knowledge')
-                .delete()
-                .in('id', staleIds);
+            const { error: delError } = await attempt(
+                db.deleteFrom('ai_knowledge').where('id', 'in', staleIds).execute(),
+            );
             if (!delError) removed = staleIds.length;
         }
     }
@@ -331,12 +342,14 @@ export async function searchKnowledge(keywords = [], { limit = 8, apiKey = null 
     // 兩路檢索同時進行（原本逐一等待：每個關鍵字一次 DB 往返，再加 embedding API 與向量 RPC）
     // ── 路 1：關鍵字檢索（ilike，永遠執行作為保底）──
     const keywordQueries = terms.map(term => {
-        const escaped = term.replace(/[%_]/g, m => `\\${m}`).replace(/[,()"]/g, ' '); // 防 .or() 篩選字串注入
-        return supabaseServer
-            .from('ai_knowledge')
-            .select('announcement_id, title, content, metadata')
-            .or(`title.ilike.%${escaped}%,content.ilike.%${escaped}%`)
-            .limit(limit * 2);
+        const pattern = `%${escapeLike(term)}%`; // 參數化查詢，只需轉義 LIKE 萬用字元
+        return attempt(
+            db.selectFrom('ai_knowledge')
+                .select(['announcement_id', 'title', 'content', 'metadata'])
+                .where((eb) => eb.or([eb('title', 'ilike', pattern), eb('content', 'ilike', pattern)]))
+                .limit(limit * 2)
+                .execute(),
+        );
     });
 
     // ── 路 2：語意檢索（向量；embedding 未回填或 RPC 不存在時自動略過）──
@@ -345,11 +358,8 @@ export async function searchKnowledge(keywords = [], { limit = 8, apiKey = null 
             // 語意檢索的 embedding 也走呼叫者的金鑰（校外使用者自付其 AI 用量）
             const queryVec = await embedText(terms.join('，'), 'RETRIEVAL_QUERY', apiKey);
             if (!queryVec) return [];
-            const { data, error } = await supabaseServer.rpc('match_ai_knowledge', {
-                query_embedding: queryVec,
-                match_count: limit * 2,
-            });
-            return !error && Array.isArray(data) ? data : [];
+            const { rows } = await sql`select * from match_ai_knowledge(${vector(queryVec)}::vector, ${limit * 2})`.execute(db);
+            return rows;
         } catch (e) {
             console.warn('[AIKnowledge] Semantic search unavailable, keyword only:', e.message);
             return [];
@@ -399,15 +409,15 @@ export async function searchKnowledge(keywords = [], { limit = 8, apiKey = null 
  * 列出所有知識條目（供 AI 「瀏覽全部公告」工具使用）。
  */
 export async function listKnowledge({ category = null, limit = 50 } = {}) {
-    let query = supabaseServer
-        .from('ai_knowledge')
-        .select('announcement_id, title, metadata')
-        .order('updated_at', { ascending: false })
+    let query = db
+        .selectFrom('ai_knowledge')
+        .select(['announcement_id', 'title', 'metadata'])
+        .orderBy('updated_at', 'desc')
         .limit(limit);
     if (category) {
-        query = query.eq('metadata->>category', category);
+        query = query.where(sql`metadata->>'category'`, '=', category);
     }
-    const { data, error } = await query;
+    const { data, error } = await attempt(query.execute());
     if (error) {
         console.error('[AIKnowledge] List failed:', error);
         return [];

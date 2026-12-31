@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { copyFile, constants } from 'fs/promises';
 import fs from 'fs';
 import path from 'path';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 
 export async function POST(request) {
@@ -22,11 +22,12 @@ export async function POST(request) {
     }
 
     // 2. 取得原始公告資料
-    const { data: original, error: fetchError } = await supabaseServer
-      .from('announcements')
-      .select('*')
-      .eq('id', announcementId)
-      .single();
+    // 查詢失敗（例如 ID 不是合法 UUID）與查無資料同樣回 404
+    const { data: original, error: fetchError } = await attempt(db
+      .selectFrom('announcements')
+      .selectAll()
+      .where('id', '=', announcementId)
+      .executeTakeFirst());
 
     if (fetchError || !original) {
       return NextResponse.json({ error: '找不到原始公告' }, { status: 404 });
@@ -57,19 +58,18 @@ export async function POST(request) {
     };
 
     // 4. 新增公告記錄
-    const { data: newAnnouncement, error: insertError } = await supabaseServer
-      .from('announcements')
-      .insert(newAnnouncementData)
-      .select()
-      .single();
-
-    if (insertError) throw insertError;
+    const newAnnouncement = await db
+      .insertInto('announcements')
+      .values(newAnnouncementData)
+      .returningAll()
+      .executeTakeFirstOrThrow();
 
     // 5. 處理附件複製
-    const { data: attachments } = await supabaseServer
-      .from('attachments')
-      .select('*')
-      .eq('announcement_id', announcementId);
+    const { data: attachments } = await attempt(db
+      .selectFrom('attachments')
+      .selectAll()
+      .where('announcement_id', '=', announcementId)
+      .execute());
 
     if (attachments && attachments.length > 0) {
       const newAttachments = [];
@@ -133,9 +133,10 @@ export async function POST(request) {
       }
 
       if (newAttachments.length > 0) {
-        const { error: attInsertError } = await supabaseServer
-          .from('attachments')
-          .insert(newAttachments);
+        const { error: attInsertError } = await attempt(db
+          .insertInto('attachments')
+          .values(newAttachments)
+          .execute());
         
         if (attInsertError) {
             console.error('插入附件記錄失敗:', attInsertError);

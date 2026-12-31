@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, checkRateLimit, validateRequestData, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 import { getLineConfig, buildAnnouncementFlex } from '@/lib/line';
 import { siteConfig } from '@/lib/siteConfig';
@@ -49,15 +49,15 @@ export async function POST(request) {
         if (!dataValidation.success) return newCorsResponse(dataValidation.error, 400);
         const { announcementId } = dataValidation.data;
 
-        // Fetch announcement from Supabase
-        const { data: announcement, error: annError } = await supabaseServer
-            .from('announcements')
-            .select('title, category, application_start_date, application_end_date, submission_method, target_audience')
-            .eq('id', announcementId)
-            .single();
+        // Fetch announcement（查詢失敗與查無資料同樣回 404）
+        const { data: announcement, error: annError } = await attempt(db
+            .selectFrom('announcements')
+            .select(['title', 'category', 'application_start_date', 'application_end_date', 'submission_method', 'target_audience'])
+            .where('id', '=', announcementId)
+            .executeTakeFirst());
 
         if (annError || !announcement) {
-            console.error('Supabase fetch error:', annError);
+            console.error('Announcement fetch error:', annError);
             return newCorsResponse({ error: '找不到指定的公告' }, 404);
         }
 

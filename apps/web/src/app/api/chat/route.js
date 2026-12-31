@@ -2,7 +2,7 @@ export const dynamic = 'force-dynamic';
 
 import { NextResponse } from 'next/server'
 import { verifyUserAuth, checkRateLimit, handleApiError } from '@/lib/apiMiddleware'
-import { supabaseServer as supabase } from '@/lib/supabase/server'
+import { db, attempt } from '@/lib/db'
 import { getSystemConfig } from '@/lib/config'
 import { runScholarshipAgent } from '@/lib/ai/agent'
 import { GEMINI_MODEL, THINKING, inlineFilePart } from '@/lib/ai/models'
@@ -17,10 +17,10 @@ async function saveHistory(userId, sessionId, userMessage, aiResponse) {
         // 記憶庫提議是「當下這回合」的一次性動作，不留在歷史裡，
         // 否則重新整理後同一張同意卡會再出現一次（可能重複寫入）。
         aiResponse = aiResponse.replace(/\[MEMORY_CONFIRM:[^\]]*\]/g, '').trimEnd();
-        await supabase.from('chat_history').insert([
+        await db.insertInto('chat_history').values([
             { user_id: userId, session_id: sessionId, role: 'user', message_content: userMessage, timestamp: new Date().toISOString() },
             { user_id: userId, session_id: sessionId, role: 'model', message_content: aiResponse, timestamp: new Date().toISOString() }
-        ]);
+        ]).execute();
     } catch (e) {
         console.error('[History] Failed to save:', e);
     }
@@ -141,17 +141,18 @@ export async function POST(request) {
         // 以下三項查詢彼此獨立，並行執行以縮短首字延遲（原本依序等待約 5 次 DB 往返）
         const loadReviewKnowledge = async () => {
             if (!isReviewMode || !reviewAnnouncementId) return null;
-            const { data } = await supabase
-                .from('ai_knowledge').select('title, content')
-                .eq('announcement_id', reviewAnnouncementId).maybeSingle();
-            return data;
+            // reviewAnnouncementId 來自前端，格式不符等錯誤視為查無資料，不中斷對話
+            const { data } = await attempt(db
+                .selectFrom('ai_knowledge').select(['title', 'content'])
+                .where('announcement_id', '=', reviewAnnouncementId).executeTakeFirst());
+            return data ?? null;
         };
 
         // 使用者自填的 AI 背景資料（個資管理），隨每次對話帶入避免重複自我介紹
         const loadUserBackground = async () => {
             try {
-                const { data: prof } = await supabase
-                    .from('profiles').select('ai_background').eq('id', userId).maybeSingle();
+                const prof = await db
+                    .selectFrom('profiles').select('ai_background').where('id', '=', userId).executeTakeFirst();
                 return prof?.ai_background || '';
             } catch { return ''; /* 欄位未建立時靜默略過 */ }
         };
@@ -161,34 +162,37 @@ export async function POST(request) {
             try {
                 // 綁定查詢與「清除紀錄」標記互不相依，一起查
                 const [{ data: lineUser }, { data: marker }] = await Promise.all([
-                    supabase
-                        .from('line_users')
+                    // 沿用原 maybeSingle() 語意：綁定超過一個 LINE 帳號時無法判斷，視為未綁定
+                    attempt(db
+                        .selectFrom('line_users')
                         .select('line_user_id')
-                        .eq('bound_user_id', userId)
-                        .maybeSingle(),
+                        .where('bound_user_id', '=', userId)
+                        .limit(2)
+                        .execute()
+                        .then(rows => (rows.length === 1 ? rows[0] : null))),
                     // 使用者按過「清除紀錄」→ 只帶入標記時間之後的 LINE 對話
-                    supabase
-                        .from('chat_history')
+                    attempt(db
+                        .selectFrom('chat_history')
                         .select('timestamp')
-                        .eq('user_id', userId)
-                        .eq('role', 'system')
-                        .eq('message_content', '__HISTORY_CLEARED__')
-                        .order('timestamp', { ascending: false })
+                        .where('user_id', '=', userId)
+                        .where('role', '=', 'system')
+                        .where('message_content', '=', '__HISTORY_CLEARED__')
+                        .orderBy('timestamp', 'desc')
                         .limit(1)
-                        .maybeSingle(),
+                        .executeTakeFirst()),
                 ]);
                 if (!lineUser?.line_user_id) return [];
 
-                let lineRecentQuery = supabase
-                    .from('line_messages')
-                    .select('role, content, message_type')
-                    .eq('line_user_id', lineUser.line_user_id)
-                    .eq('message_type', 'text')
-                    .order('created_at', { ascending: false })
+                let lineRecentQuery = db
+                    .selectFrom('line_messages')
+                    .select(['role', 'content', 'message_type'])
+                    .where('line_user_id', '=', lineUser.line_user_id)
+                    .where('message_type', '=', 'text')
+                    .orderBy('created_at', 'desc')
                     .limit(10);
-                if (marker?.timestamp) lineRecentQuery = lineRecentQuery.gt('created_at', marker.timestamp);
+                if (marker?.timestamp) lineRecentQuery = lineRecentQuery.where('created_at', '>', marker.timestamp);
 
-                const { data: lineRecent } = await lineRecentQuery;
+                const lineRecent = await lineRecentQuery.execute();
 
                 return (lineRecent || [])
                     .reverse()

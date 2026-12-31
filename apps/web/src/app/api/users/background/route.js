@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, checkRateLimit, handleApiError } from '@/lib/apiMiddleware';
 
 /**
@@ -12,8 +12,9 @@ export async function GET(request) {
         const authCheck = await verifyUserAuth(request, { requireAuth: true, endpoint: '/api/users/background' });
         if (!authCheck.success) return authCheck.error;
 
-        const { data } = await supabaseServer
-            .from('profiles').select('ai_background').eq('id', authCheck.user.id).maybeSingle();
+        // 查詢失敗（例如欄位未建立）時回傳空字串，同原本行為
+        const { data } = await attempt(db
+            .selectFrom('profiles').select('ai_background').where('id', '=', authCheck.user.id).executeTakeFirst());
         return NextResponse.json({ success: true, background: data?.ai_background || '' });
     } catch (error) {
         return handleApiError(error, 'GET /api/users/background');
@@ -31,10 +32,11 @@ export async function PUT(request) {
         const { background } = await request.json();
         const cleaned = String(background || '').trim().slice(0, 1000);
 
-        const { error } = await supabaseServer
-            .from('profiles')
-            .update({ ai_background: cleaned || null })
-            .eq('id', authCheck.user.id);
+        const { error } = await attempt(db
+            .updateTable('profiles')
+            .set({ ai_background: cleaned || null })
+            .where('id', '=', authCheck.user.id)
+            .execute());
         if (error) {
             if (error.code === '42703') {
                 return NextResponse.json({ error: '資料庫尚未套用 migration（缺少 ai_background 欄位）' }, { status: 500 });

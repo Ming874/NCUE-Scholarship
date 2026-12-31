@@ -1,13 +1,6 @@
-import { createClient } from '@supabase/supabase-js'
 import { NextResponse } from 'next/server'
 import { verifyUserAuth, checkRateLimit, validateRequestData, handleApiError, logSuccessAction } from '@/lib/apiMiddleware'
-
-// 在路由處理器中，建議使用 supabaseServer，它會從 cookie 中自動處理身份驗證
-// 而不是手動建立一個新的 client。除非您有特殊理由需要使用 SERVICE_ROLE_KEY。
-const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_SERVICE_ROLE_KEY
-);
+import { db, attempt } from '@/lib/db'
 
 // GET: 獲取用戶的聊天記錄
 export async function GET(request) {
@@ -20,13 +13,12 @@ export async function GET(request) {
 
         const targetUserId = authCheck.user.id;
 
-        let query = supabase
-            .from('chat_history')
-            .select('*')
-            .eq('user_id', targetUserId)
-            .order('timestamp', { ascending: true });
-
-        const { data, error } = await query;
+        const { data, error } = await attempt(db
+            .selectFrom('chat_history')
+            .selectAll()
+            .where('user_id', '=', targetUserId)
+            .orderBy('timestamp', 'asc')
+            .execute());
 
         if (error) {
             console.error('獲取聊天記錄失敗:', error);
@@ -43,23 +35,24 @@ export async function GET(request) {
 
         // 已綁定 LINE 帳號 → 將 LINE 對話一併合併進時間軸（雙渠道同步檢視）
         try {
-            const { data: lineUsers } = await supabase
-                .from('line_users')
+            const lineUsers = await db
+                .selectFrom('line_users')
                 .select('line_user_id')
-                .eq('bound_user_id', targetUserId);
+                .where('bound_user_id', '=', targetUserId)
+                .execute();
 
             if (lineUsers?.length > 0) {
-                let lineQuery = supabase
-                    .from('line_messages')
-                    .select('id, role, content, message_type, created_at')
-                    .in('line_user_id', lineUsers.map(u => u.line_user_id))
-                    .eq('message_type', 'text')
-                    .not('content', 'is', null)
-                    .order('created_at', { ascending: true })
+                let lineQuery = db
+                    .selectFrom('line_messages')
+                    .select(['id', 'role', 'content', 'message_type', 'created_at'])
+                    .where('line_user_id', 'in', lineUsers.map(u => u.line_user_id))
+                    .where('message_type', '=', 'text')
+                    .where('content', 'is not', null)
+                    .orderBy('created_at', 'asc')
                     .limit(300);
-                if (clearedAt) lineQuery = lineQuery.gt('created_at', clearedAt);
+                if (clearedAt) lineQuery = lineQuery.where('created_at', '>', clearedAt);
 
-                const { data: lineMsgs } = await lineQuery;
+                const lineMsgs = await lineQuery.execute();
 
                 const lineRows = (lineMsgs || []).map(msg => ({
                     id: `line-${msg.id}`,
@@ -103,18 +96,16 @@ export async function POST(request) {
             return NextResponse.json({ error: '無效的角色值' }, { status: 400 });
         }
 
-        const { data, error } = await supabase
-            .from('chat_history')
-            .insert([{
+        const data = await db
+            .insertInto('chat_history')
+            .values({
                 user_id: authCheck.user.id,
                 session_id: sessionId || crypto.randomUUID(),
                 role: role,
                 message_content: messageContent,
-            }])
-            .select()
-            .single();
-
-        if (error) throw error;
+            })
+            .returningAll()
+            .executeTakeFirstOrThrow();
 
         return NextResponse.json({ success: true, data });
 
@@ -135,22 +126,19 @@ export async function DELETE(request) {
         if (!authCheck.success) return authCheck.error;
 
         // 3. 執行刪除操作
-        const { error } = await supabase
-            .from('chat_history')
-            .delete()
-            .eq('user_id', authCheck.user.id);
-
-        if (error) {
-            throw error;
-        }
+        await db
+            .deleteFrom('chat_history')
+            .where('user_id', '=', authCheck.user.id)
+            .execute();
 
         // 寫入清除標記：合併顯示的 LINE 對話（line_messages 不會、也不該被刪除）
         // 只呈現此標記時間之後的訊息，讓「清除紀錄」對使用者視角完整生效。
-        await supabase.from('chat_history').insert({
+        // 標記寫入失敗不影響清除結果（同原本忽略錯誤）
+        await attempt(db.insertInto('chat_history').values({
             user_id: authCheck.user.id,
             role: 'system',
             message_content: '__HISTORY_CLEARED__',
-        });
+        }).execute());
 
         logSuccessAction('CHAT_HISTORY_CLEARED', '/api/chat-history', { userId: authCheck.user.id });
 

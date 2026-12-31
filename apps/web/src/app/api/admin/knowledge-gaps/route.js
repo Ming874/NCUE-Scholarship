@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, jsonb, attempt } from '@/lib/db';
 import { verifyUserAuth, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 import { validateFaqBlocks, sanitizeFaqBlocks } from '@/lib/faqBlocks';
 import { runQualityEvaluation, generateFaqDraft } from '@/lib/ai/qualityEval';
@@ -15,17 +15,16 @@ export async function GET(request) {
         const { searchParams } = new URL(request.url);
         const includeDismissed = searchParams.get('all') === '1';
 
-        let query = supabaseServer
-            .from('ai_knowledge_gaps')
-            .select('*')
-            .order('status', { ascending: true })
-            .order('frequency', { ascending: false })
-            .order('updated_at', { ascending: false });
-        if (!includeDismissed) query = query.neq('status', 'dismissed');
+        let query = db
+            .selectFrom('ai_knowledge_gaps')
+            .selectAll()
+            .orderBy('status', 'asc')
+            .orderBy('frequency', 'desc')
+            .orderBy('updated_at', 'desc');
+        if (!includeDismissed) query = query.where('status', '<>', 'dismissed');
 
-        const { data, error } = await query;
-        if (error) throw error;
-        return NextResponse.json({ success: true, gaps: data || [] });
+        const data = await query.execute();
+        return NextResponse.json({ success: true, gaps: data });
     } catch (error) {
         return handleApiError(error, ENDPOINT);
     }
@@ -58,32 +57,29 @@ export async function POST(request) {
 
         if (action === 'dismiss' || action === 'restore') {
             const status = action === 'dismiss' ? 'dismissed' : 'pending';
-            const { data, error } = await supabaseServer
-                .from('ai_knowledge_gaps')
-                .update({ status, updated_at: new Date().toISOString() })
-                .eq('id', id).select().single();
-            if (error) throw error;
+            const data = await db
+                .updateTable('ai_knowledge_gaps')
+                .set({ status, updated_at: new Date().toISOString() })
+                .where('id', '=', id).returningAll().executeTakeFirstOrThrow();
             return NextResponse.json({ success: true, gap: data });
         }
 
         if (action === 'draft') {
-            const { data: gap, error: gErr } = await supabaseServer
-                .from('ai_knowledge_gaps').select('*').eq('id', id).single();
-            if (gErr) throw gErr;
+            const gap = await db
+                .selectFrom('ai_knowledge_gaps').selectAll().where('id', '=', id).executeTakeFirstOrThrow();
 
             const draft = await generateFaqDraft(gap);
             if (!draft.success) return NextResponse.json({ error: draft.error }, { status: 422 });
 
-            const { data, error } = await supabaseServer
-                .from('ai_knowledge_gaps')
-                .update({
+            const data = await db
+                .updateTable('ai_knowledge_gaps')
+                .set({
                     suggested_question: draft.question,
-                    suggested_answer: draft.answer,
+                    suggested_answer: jsonb(draft.answer),
                     status: gap.status === 'published' ? 'published' : 'drafted',
                     updated_at: new Date().toISOString(),
                 })
-                .eq('id', id).select().single();
-            if (error) throw error;
+                .where('id', '=', id).returningAll().executeTakeFirstOrThrow();
             logSuccessAction('KNOWLEDGE_GAP_DRAFT', ENDPOINT, { adminId, id });
             return NextResponse.json({ success: true, gap: data });
         }
@@ -95,27 +91,25 @@ export async function POST(request) {
             if (blockError) return NextResponse.json({ error: blockError }, { status: 400 });
 
             // 置於 FAQ 列表末端
-            const { data: last } = await supabaseServer
-                .from('faqs').select('display_order')
-                .order('display_order', { ascending: false }).limit(1).maybeSingle();
+            const { data: last } = await attempt(db
+                .selectFrom('faqs').select('display_order')
+                .orderBy('display_order', 'desc').limit(1).executeTakeFirst());
             const nextOrder = (last?.display_order || 0) + 10;
 
-            const { data: faq, error: faqErr } = await supabaseServer
-                .from('faqs')
-                .insert({
+            const faq = await db
+                .insertInto('faqs')
+                .values({
                     question: question.trim().slice(0, 300),
-                    answer: sanitizeFaqBlocks(answer),
+                    answer: jsonb(sanitizeFaqBlocks(answer)),
                     display_order: nextOrder,
                     is_active: true,
                 })
-                .select().single();
-            if (faqErr) throw faqErr;
+                .returningAll().executeTakeFirstOrThrow();
 
-            const { data: gap, error: gapErr } = await supabaseServer
-                .from('ai_knowledge_gaps')
-                .update({ status: 'published', created_faq_id: faq.id, updated_at: new Date().toISOString() })
-                .eq('id', id).select().single();
-            if (gapErr) throw gapErr;
+            const gap = await db
+                .updateTable('ai_knowledge_gaps')
+                .set({ status: 'published', created_faq_id: faq.id, updated_at: new Date().toISOString() })
+                .where('id', '=', id).returningAll().executeTakeFirstOrThrow();
 
             logSuccessAction('KNOWLEDGE_GAP_PUBLISH', ENDPOINT, { adminId, id, faqId: faq.id });
             return NextResponse.json({ success: true, gap, faq });
@@ -137,8 +131,7 @@ export async function DELETE(request) {
         const id = searchParams.get('id');
         if (!id) return NextResponse.json({ error: '缺少 id' }, { status: 400 });
 
-        const { error } = await supabaseServer.from('ai_knowledge_gaps').delete().eq('id', id);
-        if (error) throw error;
+        await db.deleteFrom('ai_knowledge_gaps').where('id', '=', id).execute();
         return NextResponse.json({ success: true });
     } catch (error) {
         return handleApiError(error, ENDPOINT);

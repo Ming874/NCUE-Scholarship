@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt, upsert } from '@/lib/db';
 import { verifyUserAuth, handleApiError } from '@/lib/apiMiddleware';
 import { invalidateSystemConfig } from '@/lib/config';
 
@@ -36,9 +36,10 @@ export async function GET(request) {
     // Fetch from DB
     let safeDbSettings = [];
     try {
-        const { data: dbSettings, error } = await supabaseServer
-          .from('system_settings')
-          .select('*');
+        const { data: dbSettings, error } = await attempt(db
+          .selectFrom('system_settings')
+          .selectAll()
+          .execute());
 
         if (error) {
             console.error('Error fetching system_settings:', error);
@@ -113,16 +114,14 @@ export async function POST(request) {
       return NextResponse.json({ error: 'Invalid setting key' }, { status: 400 });
     }
 
-    const { error } = await supabaseServer
-      .from('system_settings')
-      .upsert({
-        key,
-        value,
-        updated_at: new Date().toISOString(),
-        updated_by: authCheck.user.id
-      });
+    // 衝突欄位為主鍵 key（同原本 upsert 的預設）
+    await upsert('system_settings', {
+      key,
+      value,
+      updated_at: new Date().toISOString(),
+      updated_by: authCheck.user.id
+    }, 'key').execute();
 
-    if (error) throw error;
     invalidateSystemConfig(key);
 
     return NextResponse.json({ success: true, message: 'Setting updated successfully' });

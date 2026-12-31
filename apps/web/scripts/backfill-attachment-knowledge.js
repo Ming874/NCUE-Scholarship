@@ -6,15 +6,19 @@
  * 內容格式與 src/lib/ai/knowledge.js 完全一致，重建後 updated_at 更新，
  * 後續增量同步會正常跳過未變更公告。
  *
- * 執行：node scripts/backfill-attachment-knowledge.js
+ * 執行：需要 DATABASE_URL，且資料庫只在 docker 網路 supabase_default 上可連線，於 repo 根目錄：
+ *   docker run --rm --network supabase_default --env-file "$APP/app.env" \
+ *     -v "$PWD":/repo -w /repo/apps/web node:24-bookworm-slim node scripts/backfill-attachment-knowledge.js
+ *   （$APP 為部署目錄，見 deploy/README.md；其他注意事項見 scripts/_db.cjs 開頭）
+ *   附件 PDF 從 apps/web/public/storage/attachments 讀取：若 deploy.conf 的 STORAGE_DIR 不在此 checkout 內，
+ *   另加 -v "$STORAGE_DIR":/repo/apps/web/public/storage:ro
  */
 
 const path = require('path');
 const fs = require('fs/promises');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env.local') });
-const { createClient } = require('@supabase/supabase-js');
-
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
+const { jsonArrayFrom } = require('kysely/helpers/postgres');
+const { db, attempt, upsert, jsonb } = require('./_db.cjs');
 const APP_URL = process.env.NEXT_PUBLIC_APP_URL || '';
 
 const MAX_PDF_PER_ANNOUNCEMENT = 3;
@@ -80,7 +84,7 @@ ${attachmentText}${attachmentFullText ? `\n\n[附件全文]\n${attachmentFullTex
 async function main() {
     const { GoogleGenAI } = await import('@google/genai');
 
-    const { data: keyRow } = await supabase.from('system_settings').select('value').eq('key', 'GEMINI_API_KEY').maybeSingle();
+    const keyRow = await db.selectFrom('system_settings').select('value').where('key', '=', 'GEMINI_API_KEY').executeTakeFirst();
     if (!keyRow?.value) { console.error('缺少 GEMINI_API_KEY'); process.exit(1); }
     const ai = new GoogleGenAI({ apiKey: keyRow.value });
 
@@ -121,11 +125,16 @@ async function main() {
 
     console.log(`[Backfill] ${new Date().toISOString()} 開始全量重建（含附件全文）…`);
 
-    const { data: announcements, error } = await supabase
-        .from('announcements')
-        .select('*, attachments(*)')
-        .eq('is_active', true)
-        .order('created_at', { ascending: false });
+    const { data: announcements, error } = await attempt(
+        db.selectFrom('announcements')
+            .selectAll('announcements')
+            .select((eb) => jsonArrayFrom(
+                eb.selectFrom('attachments').selectAll().whereRef('attachments.announcement_id', '=', 'announcements.id'),
+            ).as('attachments'))
+            .where('announcements.is_active', '=', true)
+            .orderBy('announcements.created_at', 'desc')
+            .execute(),
+    );
     if (error) { console.error(error); process.exit(1); }
 
     const total = announcements.length;
@@ -141,15 +150,15 @@ async function main() {
             announcement_id: ann.id,
             title: ann.title || '',
             content: formatAnnouncementForAI(ann, ann.attachments || [], attachmentFullText),
-            metadata: {
+            metadata: jsonb({
                 category: ann.category || null,
                 internal_id: ann.internal_id || null,
                 application_start_date: ann.application_start_date || null,
                 application_end_date: ann.application_end_date || null,
-            },
+            }),
             updated_at: new Date().toISOString(),
         };
-        const { error: upErr } = await supabase.from('ai_knowledge').upsert(row, { onConflict: 'announcement_id' });
+        const { error: upErr } = await attempt(upsert('ai_knowledge', row, 'announcement_id').execute());
         if (upErr) { fail++; console.error(`  ✗ ${ann.title?.slice(0, 30)}: ${upErr.message}`); }
         else ok++;
 

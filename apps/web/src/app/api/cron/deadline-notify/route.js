@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import { timingSafeEqual } from 'crypto';
 import nodemailer from 'nodemailer';
-import { supabaseServer } from '@/lib/supabase/server';
+import { jsonObjectFrom } from 'kysely/helpers/postgres';
+import { db, attempt } from '@/lib/db';
 import { siteConfig } from '@/lib/siteConfig';
 import { renderEmailShell, renderEmailButton, EMAIL_COLORS } from '@/lib/emailTemplate';
 import { sendPushToUsers } from '@/lib/push';
@@ -29,17 +30,21 @@ export async function GET(request) {
         const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' });
 
         // 撈出所有未通知的訂閱（含公告與使用者資料），在程式端過濾提醒窗口
-        const { data: subs, error } = await supabaseServer
-            .from('announcement_subscriptions')
-            .select(`
-                id, days_before, user_id,
-                announcements:announcement_id ( id, title, application_end_date, submission_method, is_active ),
-                profiles:user_id ( email, username )
-            `)
-            .is('notified_at', null);
-        if (error) throw error;
+        const subs = await db
+            .selectFrom('announcement_subscriptions')
+            .select(['id', 'days_before', 'user_id'])
+            .select((eb) => [
+                jsonObjectFrom(eb.selectFrom('announcements')
+                    .select(['id', 'title', 'application_end_date', 'submission_method', 'is_active'])
+                    .whereRef('announcements.id', '=', 'announcement_subscriptions.announcement_id')).as('announcements'),
+                jsonObjectFrom(eb.selectFrom('profiles')
+                    .select(['email', 'username'])
+                    .whereRef('profiles.id', '=', 'announcement_subscriptions.user_id')).as('profiles'),
+            ])
+            .where('notified_at', 'is', null)
+            .execute();
 
-        const due = (subs || []).filter(s => {
+        const due = subs.filter(s => {
             const ann = s.announcements;
             if (!ann?.is_active || !ann.application_end_date) return false;
             if (ann.application_end_date < today) return false; // 已截止不再提醒
@@ -90,10 +95,11 @@ export async function GET(request) {
             if (!email) {
                 // 沒有 Email 可寄：推播成功就標記已通知，否則留待明天重試
                 if (pushOk) {
-                    await supabaseServer
-                        .from('announcement_subscriptions')
-                        .update({ notified_at: new Date().toISOString() })
-                        .eq('id', sub.id);
+                    await attempt(db
+                        .updateTable('announcement_subscriptions')
+                        .set({ notified_at: new Date().toISOString() })
+                        .where('id', '=', sub.id)
+                        .execute());
                 }
                 continue;
             }
@@ -117,10 +123,12 @@ export async function GET(request) {
                         `,
                     }),
                 });
-                await supabaseServer
-                    .from('announcement_subscriptions')
-                    .update({ notified_at: new Date().toISOString() })
-                    .eq('id', sub.id);
+                // 標記失敗不影響計數（同原本不檢查 update 錯誤）
+                await attempt(db
+                    .updateTable('announcement_subscriptions')
+                    .set({ notified_at: new Date().toISOString() })
+                    .where('id', '=', sub.id)
+                    .execute());
                 sent++;
             } catch (e) {
                 console.error(`[deadline-notify] Failed for subscription ${sub.id}:`, e.message);

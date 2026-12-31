@@ -16,7 +16,7 @@ import {
     isLikelyGeminiKey,
     resolveAccountStatus,
 } from '@ncue/core';
-import { supabaseServer } from '../supabase/server';
+import { db, attempt } from '../db';
 import { getSystemConfig } from '../config';
 import { decryptSecret } from '../secretBox';
 import { GEMINI_MODEL, THINKING } from './models';
@@ -24,7 +24,7 @@ import { GEMINI_MODEL, THINKING } from './models';
 /** 驗證金鑰時使用的模型（與助理主要模型一致，確保金鑰真的能跑對話） */
 const VALIDATION_MODEL = GEMINI_MODEL;
 
-const PROFILE_FIELDS = 'id, email, student_id, account_type, gemini_key_storage, gemini_key_hint, gemini_key_updated_at';
+const PROFILE_FIELDS = ['id', 'email', 'student_id', 'account_type', 'gemini_key_storage', 'gemini_key_hint', 'gemini_key_updated_at'];
 
 /** 由請求標頭取出前端附帶的自備金鑰（local 儲存模式） */
 export function readKeyFromRequest(request) {
@@ -37,11 +37,9 @@ export function readKeyFromRequest(request) {
 
 /** 讀取帳號的金鑰設定狀態（含 profile 原始欄位） */
 export async function getAiKeyState(userId) {
-    const { data, error } = await supabaseServer
-        .from('profiles')
-        .select(PROFILE_FIELDS)
-        .eq('id', userId)
-        .maybeSingle();
+    const { data, error } = await attempt(
+        db.selectFrom('profiles').select(PROFILE_FIELDS).where('id', '=', userId).executeTakeFirst(),
+    );
 
     if (error) {
         // 尚未套用 migration（缺欄位）時視為一般彰師帳號，平台維持原行為
@@ -91,11 +89,9 @@ export async function resolveGeminiKeyForUser({ userId, request = null, requestK
 
         if (status.keyStorage === 'server') {
             // 密文存於 user_ai_keys（RLS 無 policy，僅 service role 可讀）
-            const { data: keyRow } = await supabaseServer
-                .from('user_ai_keys')
-                .select('cipher')
-                .eq('user_id', userId)
-                .maybeSingle();
+            const { data: keyRow } = await attempt(
+                db.selectFrom('user_ai_keys').select('cipher').where('user_id', '=', userId).executeTakeFirst(),
+            );
             const decrypted = normalizeGeminiKey(decryptSecret(keyRow?.cipher));
             if (decrypted) return { ok: true, apiKey: decrypted, source: 'user-server', status };
             return {

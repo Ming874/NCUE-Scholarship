@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db } from '@/lib/db';
 import { verifyUserAuth, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 
 /**
@@ -19,15 +19,21 @@ export async function GET(request) {
         const q = (searchParams.get('q') || '').trim();
         if (q.length < 1) return NextResponse.json({ success: true, users: [] });
 
+        // 沿用原本的字元過濾（原為防 PostgREST .or() 字串注入；現已參數化，保留以維持相同的搜尋結果）
         const escaped = q.replace(/[%_,]/g, '');
-        const { data, error } = await supabaseServer
-            .from('profiles')
-            .select('id, username, student_id, email')
-            .or(`username.ilike.%${escaped}%,student_id.ilike.%${escaped}%,email.ilike.%${escaped}%`)
-            .limit(8);
+        const pattern = `%${escaped}%`;
+        const data = await db
+            .selectFrom('profiles')
+            .select(['id', 'username', 'student_id', 'email'])
+            .where((eb) => eb.or([
+                eb('username', 'ilike', pattern),
+                eb('student_id', 'ilike', pattern),
+                eb('email', 'ilike', pattern),
+            ]))
+            .limit(8)
+            .execute();
 
-        if (error) throw error;
-        return NextResponse.json({ success: true, users: data || [] });
+        return NextResponse.json({ success: true, users: data });
     } catch (error) {
         return handleApiError(error, '/api/admin/line/bind');
     }
@@ -41,12 +47,11 @@ export async function POST(request) {
         const { lineUserId, userId } = await request.json();
         if (!lineUserId) return NextResponse.json({ error: '缺少 lineUserId' }, { status: 400 });
 
-        const { error } = await supabaseServer
-            .from('line_users')
-            .update({ bound_user_id: userId || null, updated_at: new Date().toISOString() })
-            .eq('line_user_id', lineUserId);
-
-        if (error) throw error;
+        await db
+            .updateTable('line_users')
+            .set({ bound_user_id: userId || null, updated_at: new Date().toISOString() })
+            .where('line_user_id', '=', lineUserId)
+            .execute();
 
         logSuccessAction(userId ? 'LINE_USER_BIND' : 'LINE_USER_UNBIND', '/api/admin/line/bind', {
             adminId: authCheck.user.id, lineUserId, userId: userId || null,

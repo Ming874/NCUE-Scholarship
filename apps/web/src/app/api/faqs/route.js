@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
 
@@ -9,12 +9,13 @@ export const dynamic = 'force-dynamic';
  */
 export async function GET() {
     try {
-        const { data, error } = await supabaseServer
-            .from('faqs')
-            .select('id, question, answer, display_order')
-            .eq('is_active', true)
-            .order('display_order', { ascending: true })
-            .order('created_at', { ascending: true });
+        const { data, error } = await attempt(db
+            .selectFrom('faqs')
+            .select(['id', 'question', 'answer', 'display_order'])
+            .where('is_active', '=', true)
+            .orderBy('display_order', 'asc')
+            .orderBy('created_at', 'asc')
+            .execute());
 
         if (error) {
             console.warn('[faqs] fetch failed (table may not exist yet):', error.message);

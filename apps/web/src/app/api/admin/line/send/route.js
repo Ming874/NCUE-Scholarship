@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, checkRateLimit, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 import { pushMessage, buildAnnouncementLineText } from '@/lib/line';
 
@@ -25,11 +25,13 @@ export async function POST(request) {
         // 公告寄送：以純文字推播（與預覽一致）；聊天室紀錄存同一份可讀文字快照
         let messageText = text?.trim();
         if (announcementId) {
-            const { data: announcement, error: annError } = await supabaseServer
-                .from('announcements')
-                .select('title, category, application_start_date, application_end_date, submission_method, target_audience, is_active')
-                .eq('id', announcementId)
-                .single();
+            // attempt：announcementId 格式不符（非 UUID）時同樣回 404，而非 500
+            const { data: announcement, error: annError } = await attempt(
+                db.selectFrom('announcements')
+                    .select(['title', 'category', 'application_start_date', 'application_end_date', 'submission_method', 'target_audience', 'is_active'])
+                    .where('id', '=', announcementId)
+                    .executeTakeFirst(),
+            );
             if (annError || !announcement) {
                 return NextResponse.json({ error: '找不到指定的公告' }, { status: 404 });
             }
@@ -38,16 +40,20 @@ export async function POST(request) {
 
         await pushMessage(lineUserId, messageText);
 
-        await supabaseServer.from('line_messages').insert({
+        // 訊息已送出：寫入聊天紀錄失敗只記錄，不讓這次回覆變成 500
+        const { error: saveError } = await attempt(db.insertInto('line_messages').values({
             line_user_id: lineUserId,
             role: 'admin',
             message_type: 'text',
             content: messageText,
-        });
-        await supabaseServer
-            .from('line_users')
-            .update({ last_message_at: new Date().toISOString() })
-            .eq('line_user_id', lineUserId);
+        }).execute());
+        if (saveError) console.warn('[LINE] Save admin message failed:', saveError.message);
+        await attempt(
+            db.updateTable('line_users')
+                .set({ last_message_at: new Date().toISOString() })
+                .where('line_user_id', '=', lineUserId)
+                .execute(),
+        );
 
         logSuccessAction('LINE_ADMIN_REPLY', '/api/admin/line/send', {
             adminId: authCheck.user.id,

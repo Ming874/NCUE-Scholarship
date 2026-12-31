@@ -11,7 +11,7 @@
  *   AI 僅產生草稿；務必經管理員審核後才發佈為正式 FAQ。
  */
 
-import { supabaseServer } from '../supabase/server';
+import { db, attempt, jsonb } from '../db';
 import { getSystemConfig, setSystemConfig } from '../config';
 import { searchKnowledge } from './knowledge';
 import { validateFaqBlocks } from '../faqBlocks';
@@ -70,18 +70,18 @@ export async function runQualityEvaluation({ days = 30 } = {}) {
 
     // 1. 蒐集近期使用者提問（網頁 chat_history + LINE line_messages）與 👎 回覆
     const [webQ, lineQ, downFb, faqRows, existingGaps] = await Promise.all([
-        supabaseServer.from('chat_history')
+        attempt(db.selectFrom('chat_history')
             .select('message_content')
-            .eq('role', 'user').gte('timestamp', since)
-            .order('timestamp', { ascending: false }).limit(MAX_QUESTIONS),
-        supabaseServer.from('line_messages')
+            .where('role', '=', 'user').where('timestamp', '>=', since)
+            .orderBy('timestamp', 'desc').limit(MAX_QUESTIONS).execute()),
+        attempt(db.selectFrom('line_messages')
             .select('content')
-            .eq('role', 'user').eq('message_type', 'text').gte('created_at', since)
-            .order('created_at', { ascending: false }).limit(MAX_QUESTIONS),
-        supabaseServer.from('ai_message_feedback')
-            .select('question').eq('rating', 'down').gte('created_at', since).limit(100),
-        supabaseServer.from('faqs').select('question').eq('is_active', true),
-        supabaseServer.from('ai_knowledge_gaps').select('topic_key, status, frequency, sample_questions'),
+            .where('role', '=', 'user').where('message_type', '=', 'text').where('created_at', '>=', since)
+            .orderBy('created_at', 'desc').limit(MAX_QUESTIONS).execute()),
+        attempt(db.selectFrom('ai_message_feedback')
+            .select('question').where('rating', '=', 'down').where('created_at', '>=', since).limit(100).execute()),
+        attempt(db.selectFrom('faqs').select('question').where('is_active', '=', true).execute()),
+        attempt(db.selectFrom('ai_knowledge_gaps').select(['topic_key', 'status', 'frequency', 'sample_questions']).execute()),
     ]);
 
     const questions = [
@@ -157,25 +157,25 @@ ${downvotedQuestions.length ? `【AI 回覆曾被學生標記為不佳的提問�
             // 已被管理員處理（發佈/忽略）→ 不重新出現，避免打擾
             if (existing.status === 'dismissed' || existing.status === 'published') { skipped++; continue; }
             const mergedSamples = [...new Set([...(existing.sample_questions || []), ...samples])].slice(0, SAMPLE_CAP);
-            const { error } = await supabaseServer.from('ai_knowledge_gaps').update({
+            const { error } = await attempt(db.updateTable('ai_knowledge_gaps').set({
                 topic,
                 representative_question: String(g.representativeQuestion || '').trim().slice(0, 300) || existing.representative_question,
-                sample_questions: mergedSamples,
+                sample_questions: jsonb(mergedSamples),
                 frequency: Math.max(frequency, existing.frequency || 0),
                 rationale: String(g.rationale || '').trim().slice(0, 500),
                 last_evaluated_at: new Date().toISOString(),
                 updated_at: new Date().toISOString(),
-            }).eq('topic_key', topicKey);
+            }).where('topic_key', '=', topicKey).execute());
             if (!error) upserted++;
         } else {
-            const { error } = await supabaseServer.from('ai_knowledge_gaps').insert({
+            const { error } = await attempt(db.insertInto('ai_knowledge_gaps').values({
                 topic, topic_key: topicKey,
                 representative_question: String(g.representativeQuestion || '').trim().slice(0, 300),
-                sample_questions: samples,
+                sample_questions: jsonb(samples),
                 frequency,
                 rationale: String(g.rationale || '').trim().slice(0, 500),
                 status: 'pending',
-            });
+            }).execute());
             if (!error) upserted++;
         }
     }

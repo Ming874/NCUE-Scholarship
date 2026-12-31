@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 import fs from 'fs/promises';
 import path from 'path';
@@ -17,31 +17,31 @@ export async function POST(req) {
     }
 
     // 1. Get attachments
-    const { data: attachments, error: attError } = await supabaseServer
-        .from('attachments')
+    const { data: attachments, error: attError } = await attempt(db
+        .selectFrom('attachments')
         .select('stored_file_path')
-        .in('announcement_id', ids);
+        .where('announcement_id', 'in', ids)
+        .execute());
 
     // 2. 附件實體檔存在本機 public/storage/attachments（不是 Supabase Storage），於 DB 刪除後清除（見步驟 4）
     const filePaths = !attError ? [...new Set((attachments || []).map(a => a.stored_file_path).filter(Boolean))] : [];
 
     // 3. Delete DB records (Manual Cascade)
     //    ai_knowledge 由外鍵 ON DELETE CASCADE 自動移除，這裡再明確清一次以保險
-    await supabaseServer.from('ai_knowledge').delete().in('announcement_id', ids);
-    await supabaseServer.from('attachments').delete().in('announcement_id', ids);
-    await supabaseServer.from('announcement_views').delete().in('announcement_id', ids);
+    //    （這三步與原本相同：失敗不中斷，交給下面刪除公告本身判斷）
+    await attempt(db.deleteFrom('ai_knowledge').where('announcement_id', 'in', ids).execute());
+    await attempt(db.deleteFrom('attachments').where('announcement_id', 'in', ids).execute());
+    await attempt(db.deleteFrom('announcement_views').where('announcement_id', 'in', ids).execute());
     
-    const { error: delError } = await supabaseServer
-        .from('announcements')
-        .delete()
-        .in('id', ids);
-
-    if (delError) throw delError;
+    await db
+        .deleteFrom('announcements')
+        .where('id', 'in', ids)
+        .execute();
 
     // 4. 刪除不再被任何公告引用的實體檔（否則刪除公告後附件仍可公開下載）
     if (filePaths.length > 0) {
-        const { data: stillUsed } = await supabaseServer
-            .from('attachments').select('stored_file_path').in('stored_file_path', filePaths);
+        const { data: stillUsed } = await attempt(db
+            .selectFrom('attachments').select('stored_file_path').where('stored_file_path', 'in', filePaths).execute());
         const keep = new Set((stillUsed || []).map(r => r.stored_file_path));
         await Promise.all(filePaths.filter(p => !keep.has(p)).map(async (p) => {
             const abs = path.resolve(process.cwd(), 'public', String(p).replace(/^\/+/, ''));

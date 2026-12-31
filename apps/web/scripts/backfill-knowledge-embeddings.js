@@ -8,17 +8,19 @@
  * 相依：需先套用 pgvector migration（embedding 欄位存在），否則會報欄位不存在。
  * 執行：node scripts/backfill-knowledge-embeddings.js [--all]
  *   預設只回填 embedding IS NULL 的條目；--all 強制全部重算。
+ *   需要 DATABASE_URL 與 GEMINI_API_KEY，且資料庫只在 docker 網路 supabase_default 上可連線，於 repo 根目錄：
+ *     docker run --rm --network supabase_default --env-file "$APP/app.env" \
+ *       -v "$PWD":/repo -w /repo/apps/web node:24-bookworm-slim node scripts/backfill-knowledge-embeddings.js [--all]
+ *   （$APP 為部署目錄，見 deploy/README.md；其他注意事項見 scripts/_db.cjs 開頭）
  *
  * 速率：每筆呼叫一次 Gemini embedContent，內建節流避免觸發 RPM 限制。
  */
 
 const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env.local') });
-const { createClient } = require('@supabase/supabase-js');
 const { GoogleGenAI } = require('@google/genai');
+const { db, attempt, vector } = require('./_db.cjs');
 
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
 const EMBEDDING_DIM = 1536;
@@ -26,8 +28,8 @@ const EMBEDDING_MODEL = 'gemini-embedding-001';
 const THROTTLE_MS = 400;          // 每筆間隔，避免觸發 embedding RPM 上限
 const FORCE_ALL = process.argv.includes('--all');
 
-if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-    console.error('[Backfill] Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY');
+if (!process.env.DATABASE_URL) {
+    console.error('[Backfill] Missing DATABASE_URL');
     process.exit(1);
 }
 if (!GEMINI_API_KEY) {
@@ -36,7 +38,6 @@ if (!GEMINI_API_KEY) {
     process.exit(1);
 }
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -56,12 +57,12 @@ async function embedText(text) {
 async function backfill() {
     console.log(`[Backfill] ${new Date().toISOString()} Start (mode: ${FORCE_ALL ? 'all' : 'missing-only'})`);
 
-    let query = supabase
-        .from('ai_knowledge')
-        .select('id, announcement_id, title, content, embedding');
-    if (!FORCE_ALL) query = query.is('embedding', null);
+    let query = db
+        .selectFrom('ai_knowledge')
+        .select(['id', 'announcement_id', 'title', 'content', 'embedding']);
+    if (!FORCE_ALL) query = query.where('embedding', 'is', null);
 
-    const { data: rows, error } = await query;
+    const { data: rows, error } = await attempt(query.execute());
     if (error) {
         if (/embedding|column|vector/i.test(error.message || '')) {
             console.error('[Backfill] embedding 欄位不存在——請先套用 pgvector migration。');
@@ -78,10 +79,12 @@ async function backfill() {
         try {
             const vec = await embedText(`${row.title}\n${row.content}`);
             if (!vec) { failed++; console.warn(`[Backfill] Empty vector for ${row.announcement_id}`); continue; }
-            const { error: upErr } = await supabase
-                .from('ai_knowledge')
-                .update({ embedding: vec })
-                .eq('id', row.id);
+            const { error: upErr } = await attempt(
+                db.updateTable('ai_knowledge')
+                    .set({ embedding: vector(vec) })
+                    .where('id', '=', row.id)
+                    .execute(),
+            );
             if (upErr) { failed++; console.error(`[Backfill] Update failed ${row.announcement_id}:`, upErr.message); }
             else { done++; }
         } catch (e) {

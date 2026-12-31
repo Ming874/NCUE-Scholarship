@@ -1,4 +1,4 @@
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import HomePageClient from '@/components/HomePageClient';
 import JsonLd from '@/components/JsonLd';
 
@@ -10,11 +10,12 @@ export async function generateMetadata({ searchParams }) {
     return { alternates: { canonical: '/' } };
   }
 
-  const { data: announcement } = await supabaseServer
-    .from('announcements')
-    .select('title, summary')
-    .eq('id', announcement_id)
-    .single();
+  // 查詢失敗（例如網址帶了不合法的 UUID）與查無資料一樣視為沒有公告
+  const { data: announcement } = await attempt(db
+    .selectFrom('announcements')
+    .select(['title', 'summary'])
+    .where('id', '=', announcement_id)
+    .executeTakeFirst());
 
   if (!announcement) {
     return {};
@@ -41,12 +42,12 @@ export default async function Home({ searchParams }) {
   let announcement = null;
 
   if (announcement_id) {
-    const { data } = await supabaseServer
-      .from('announcements')
-      .select('*')
-      .eq('id', announcement_id)
-      .single();
-    announcement = data;
+    const { data } = await attempt(db
+      .selectFrom('announcements')
+      .selectAll()
+      .where('id', '=', announcement_id)
+      .executeTakeFirst());
+    announcement = data ?? null;
   }
 
   return (

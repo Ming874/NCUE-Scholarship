@@ -5,7 +5,7 @@ import { randomInt } from 'crypto';
 import { after } from 'next/server';
 import { promises as fs } from 'fs';
 import path from 'path';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt, upsert } from '@/lib/db';
 import { getSystemConfig } from '@/lib/config';
 import { getLineConfig, verifyLineSignature, replyMessage, pushMessage, startLoadingAnimation, getLineProfile, downloadLineContent, sanitizeLineUserId } from '@/lib/line';
 import { runScholarshipAgentText } from '@/lib/ai/agent';
@@ -77,13 +77,15 @@ async function storeLineImage(lineUserId, messageId) {
 const PROFILE_SYNC_TTL_MS = 6 * 60 * 60 * 1000;
 const profileSyncedAt = new Map();
 
+// 好友資料與聊天紀錄的寫入一律「失敗只記錄」：不可因此中斷後續的回覆流程
 async function upsertLineUser(lineUserId, { refreshProfile = false, isFollowed = true } = {}) {
     const now = new Date().toISOString();
-    const { data: existing } = await supabaseServer
-        .from('line_users')
-        .select('line_user_id, display_name')
-        .eq('line_user_id', lineUserId)
-        .maybeSingle();
+    const { data: existing } = await attempt(
+        db.selectFrom('line_users')
+            .select(['line_user_id', 'display_name'])
+            .where('line_user_id', '=', lineUserId)
+            .executeTakeFirst(),
+    );
 
     const row = { line_user_id: lineUserId, is_followed: isFollowed, updated_at: now };
 
@@ -98,20 +100,24 @@ async function upsertLineUser(lineUserId, { refreshProfile = false, isFollowed =
         }
     }
 
-    await supabaseServer.from('line_users').upsert(row, { onConflict: 'line_user_id' });
+    const { error } = await attempt(upsert('line_users', row, 'line_user_id').execute());
+    if (error) console.warn('[LINE Webhook] Upsert line user failed:', error.message);
 }
 
 async function saveLineMessage(lineUserId, role, content, messageType = 'text') {
-    await supabaseServer.from('line_messages').insert({
+    const { error } = await attempt(db.insertInto('line_messages').values({
         line_user_id: lineUserId,
         role,
         message_type: messageType,
         content,
-    });
-    await supabaseServer
-        .from('line_users')
-        .update({ last_message_at: new Date().toISOString() })
-        .eq('line_user_id', lineUserId);
+    }).execute());
+    if (error) console.warn('[LINE Webhook] Save message failed:', error.message);
+    await attempt(
+        db.updateTable('line_users')
+            .set({ last_message_at: new Date().toISOString() })
+            .where('line_user_id', '=', lineUserId)
+            .execute(),
+    );
 }
 
 /**
@@ -166,12 +172,14 @@ function checkLineAiRpm(lineUserId) {
 }
 
 async function handleAiReply(lineUserId, replyToken, boundUserId = null) {
-    const { data: recent } = await supabaseServer
-        .from('line_messages')
-        .select('role, content, message_type')
-        .eq('line_user_id', lineUserId)
-        .order('created_at', { ascending: false })
-        .limit(10);
+    const { data: recent } = await attempt(
+        db.selectFrom('line_messages')
+            .select(['role', 'content', 'message_type'])
+            .where('line_user_id', '=', lineUserId)
+            .orderBy('created_at', 'desc')
+            .limit(10)
+            .execute(),
+    );
 
     const lineHistory = (recent || [])
         .reverse()
@@ -183,22 +191,23 @@ async function handleAiReply(lineUserId, replyToken, boundUserId = null) {
     // 綁定帳號 → 撈網頁版 chat_history 作為前情上下文
     let webHistory = [];
     try {
-        const { data: lineUser } = await supabaseServer
-            .from('line_users')
+        const lineUser = await db
+            .selectFrom('line_users')
             .select('bound_user_id')
-            .eq('line_user_id', lineUserId)
-            .maybeSingle();
+            .where('line_user_id', '=', lineUserId)
+            .executeTakeFirst();
 
         if (lineUser?.bound_user_id) {
-            const { data: webRecent } = await supabaseServer
-                .from('chat_history')
-                .select('role, message_content')
-                .eq('user_id', lineUser.bound_user_id)
-                .neq('role', 'system') // 排除清除紀錄標記列
-                .order('timestamp', { ascending: false })
-                .limit(10);
+            const webRecent = await db
+                .selectFrom('chat_history')
+                .select(['role', 'message_content'])
+                .where('user_id', '=', lineUser.bound_user_id)
+                .where('role', '<>', 'system') // 排除清除紀錄標記列
+                .orderBy('timestamp', 'desc')
+                .limit(10)
+                .execute();
 
-            webHistory = (webRecent || [])
+            webHistory = webRecent
                 .reverse()
                 .filter(msg => msg.message_content)
                 .map(msg => ({ role: msg.role === 'user' ? 'user' : 'model', content: msg.message_content }));
@@ -218,8 +227,8 @@ async function handleAiReply(lineUserId, replyToken, boundUserId = null) {
     let userContext = '';
     if (boundUserId) {
         try {
-            const { data: prof } = await supabaseServer
-                .from('profiles').select('ai_background').eq('id', boundUserId).maybeSingle();
+            const prof = await db
+                .selectFrom('profiles').select('ai_background').where('id', '=', boundUserId).executeTakeFirst();
             userContext = prof?.ai_background
                 ? `## 使用者背景資料（本人自填，僅供推薦合適獎學金參考，不得複誦全文）\n${prof.ai_background}`
                 : '';
@@ -279,10 +288,11 @@ async function processEvent(event) {
             break;
         }
         case 'unfollow': {
-            await supabaseServer
-                .from('line_users')
-                .update({ is_followed: false, updated_at: new Date().toISOString() })
-                .eq('line_user_id', lineUserId);
+            await db
+                .updateTable('line_users')
+                .set({ is_followed: false, updated_at: new Date().toISOString() })
+                .where('line_user_id', '=', lineUserId)
+                .execute();
             break;
         }
         case 'message': {
@@ -296,17 +306,17 @@ async function processEvent(event) {
                 if (/^(帳號綁定|綁定帳號|綁定)$/.test(message.text.trim())) {
                     try {
                         // 已綁定 → 直接告知綁定帳號，不再發碼
-                        const { data: bindUser } = await supabaseServer
-                            .from('line_users')
+                        const bindUser = await db
+                            .selectFrom('line_users')
                             .select('bound_user_id')
-                            .eq('line_user_id', lineUserId)
-                            .maybeSingle();
+                            .where('line_user_id', '=', lineUserId)
+                            .executeTakeFirst();
                         if (bindUser?.bound_user_id) {
-                            const { data: prof } = await supabaseServer
-                                .from('profiles')
+                            const prof = await db
+                                .selectFrom('profiles')
                                 .select('email')
-                                .eq('id', bindUser.bound_user_id)
-                                .maybeSingle();
+                                .where('id', '=', bindUser.bound_user_id)
+                                .executeTakeFirst();
                             const alreadyBound = `您已完成帳號綁定${prof?.email ? `（帳號：${prof.email}）` : ''}，可直接在此詢問獎學金問題！\n\n若要改綁其他帳號，請先至平台「個資管理」頁面解除綁定：\n${siteConfig.url}/profile`;
                             await replyMessage(event.replyToken, alreadyBound);
                             await saveLineMessage(lineUserId, 'ai', alreadyBound);
@@ -314,12 +324,12 @@ async function processEvent(event) {
                         }
 
                         const code = String(randomInt(100000, 1000000)); // 密碼學亂數（Math.random 可被預測）
-                        await supabaseServer.from('line_bind_codes').delete().eq('line_user_id', lineUserId);
-                        await supabaseServer.from('line_bind_codes').insert({
+                        await db.deleteFrom('line_bind_codes').where('line_user_id', '=', lineUserId).execute();
+                        await db.insertInto('line_bind_codes').values({
                             code,
                             line_user_id: lineUserId,
                             expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-                        });
+                        }).execute();
                         const bindReply = `您的綁定驗證碼:${code}\n\n請於 10 分鐘內至平台「個資管理」頁面的「LINE 帳號綁定」輸入此驗證碼，完成綁定後，AI 獎學金助理將同步您在 LINE 與網頁的對話紀錄。\n${siteConfig.url}/profile`;
                         await replyMessage(event.replyToken, bindReply);
                         await saveLineMessage(lineUserId, 'ai', bindReply);
@@ -330,11 +340,12 @@ async function processEvent(event) {
                 }
 
                 // 未綁定平台帳號 → 不觸發 AI，回覆綁定引導
-                const { data: boundCheck } = await supabaseServer
-                    .from('line_users')
-                    .select('bound_user_id')
-                    .eq('line_user_id', lineUserId)
-                    .maybeSingle();
+                const { data: boundCheck } = await attempt(
+                    db.selectFrom('line_users')
+                        .select('bound_user_id')
+                        .where('line_user_id', '=', lineUserId)
+                        .executeTakeFirst(),
+                );
 
                 if (!boundCheck?.bound_user_id) {
                     try {

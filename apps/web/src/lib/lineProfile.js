@@ -1,4 +1,4 @@
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { getLineProfile } from '@/lib/line';
 
 /**
@@ -21,10 +21,12 @@ export async function syncLineUserProfile(lineUserId) {
         picture_url: profile.pictureUrl || null,
         status_message: profile.statusMessage || null,
     };
-    const { error } = await supabaseServer
-        .from('line_users')
-        .update({ ...fresh, updated_at: new Date().toISOString() })
-        .eq('line_user_id', lineUserId);
+    const { error } = await attempt(
+        db.updateTable('line_users')
+            .set({ ...fresh, updated_at: new Date().toISOString() })
+            .where('line_user_id', '=', lineUserId)
+            .execute(),
+    );
     if (error) console.warn('[LINE] Profile sync write failed:', error.message);
 
     return { displayName: fresh.display_name, pictureUrl: fresh.picture_url, statusMessage: fresh.status_message };

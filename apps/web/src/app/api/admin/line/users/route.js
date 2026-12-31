@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { jsonObjectFrom } from 'kysely/helpers/postgres';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, handleApiError } from '@/lib/apiMiddleware';
 
 /**
@@ -11,20 +12,26 @@ export async function GET(request) {
         const authCheck = await verifyUserAuth(request, { requireAdmin: true, endpoint: '/api/admin/line/users' });
         if (!authCheck.success) return authCheck.error;
 
-        const { data: users, error } = await supabaseServer
-            .from('line_users')
-            .select('line_user_id, display_name, picture_url, is_followed, followed_at, last_message_at, is_pinned, bound_user_id, bound_profile:bound_user_id(username, student_id)')
-            .order('is_pinned', { ascending: false })
-            .order('last_message_at', { ascending: false, nullsFirst: false });
-
-        if (error) throw error;
+        const users = await db
+            .selectFrom('line_users')
+            .select(['line_user_id', 'display_name', 'picture_url', 'is_followed', 'followed_at', 'last_message_at', 'is_pinned', 'bound_user_id'])
+            .select((eb) => jsonObjectFrom(
+                eb.selectFrom('profiles')
+                    .select(['username', 'student_id'])
+                    .whereRef('profiles.id', '=', 'line_users.bound_user_id'),
+            ).as('bound_profile'))
+            .orderBy('is_pinned', 'desc')
+            .orderBy('last_message_at', (ob) => ob.desc().nullsLast())
+            .execute();
 
         // 未讀數（好友傳來且未讀的訊息）
-        const { data: unreadRows } = await supabaseServer
-            .from('line_messages')
-            .select('line_user_id')
-            .eq('role', 'user')
-            .eq('is_read', false);
+        const { data: unreadRows } = await attempt(
+            db.selectFrom('line_messages')
+                .select('line_user_id')
+                .where('role', '=', 'user')
+                .where('is_read', '=', false)
+                .execute(),
+        );
 
         const unreadMap = {};
         for (const row of unreadRows || []) {
@@ -33,7 +40,7 @@ export async function GET(request) {
 
         return NextResponse.json({
             success: true,
-            users: (users || []).map(u => ({ ...u, unread_count: unreadMap[u.line_user_id] || 0 })),
+            users: users.map(u => ({ ...u, unread_count: unreadMap[u.line_user_id] || 0 })),
         });
     } catch (error) {
         return handleApiError(error, '/api/admin/line/users');
@@ -49,11 +56,11 @@ export async function PUT(request) {
         const { lineUserId, isPinned } = await request.json();
         if (!lineUserId) return NextResponse.json({ error: '缺少 lineUserId' }, { status: 400 });
 
-        const { error } = await supabaseServer
-            .from('line_users')
-            .update({ is_pinned: Boolean(isPinned), updated_at: new Date().toISOString() })
-            .eq('line_user_id', lineUserId);
-        if (error) throw error;
+        await db
+            .updateTable('line_users')
+            .set({ is_pinned: Boolean(isPinned), updated_at: new Date().toISOString() })
+            .where('line_user_id', '=', lineUserId)
+            .execute();
 
         return NextResponse.json({ success: true });
     } catch (error) {

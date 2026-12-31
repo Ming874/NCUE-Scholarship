@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
-import { supabaseServer } from '@/lib/supabase/server';
+import { jsonArrayFrom } from 'kysely/helpers/postgres';
+import { db, attempt } from '@/lib/db';
 import { siteConfig } from '@/lib/siteConfig';
 import { sanitizeRichHtmlServer } from '@/lib/richHtml.server';
 
@@ -29,12 +30,16 @@ function stripHtml(html, max = 160) {
 }
 
 async function getAnnouncement(id) {
-    const { data } = await supabaseServer
-        .from('announcements')
-        .select('*, attachments(*)')
-        .eq('id', id)
-        .maybeSingle();
-    return data;
+    // 查詢失敗（例如不合法的 UUID）與查無資料一樣回 null → 404
+    const { data } = await attempt(db
+        .selectFrom('announcements')
+        .selectAll('announcements')
+        .select((eb) => jsonArrayFrom(eb.selectFrom('attachments')
+            .selectAll('attachments')
+            .whereRef('attachments.announcement_id', '=', 'announcements.id')).as('attachments'))
+        .where('announcements.id', '=', id)
+        .executeTakeFirst());
+    return data ?? null;
 }
 
 export async function generateMetadata({ params }) {

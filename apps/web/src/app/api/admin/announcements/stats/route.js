@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db } from '@/lib/db';
 import { verifyUserAuth, handleApiError } from '@/lib/apiMiddleware';
 
 export const dynamic = 'force-dynamic';
@@ -10,11 +10,10 @@ export async function GET(req) {
 
   try {
     // 1. Total Announcements & View Count Sum
-    const { data: allAnnouncements, error: fetchError } = await supabaseServer
-      .from('announcements')
-      .select('id, view_count, application_end_date, created_at');
-
-    if (fetchError) throw fetchError;
+    const allAnnouncements = await db
+      .selectFrom('announcements')
+      .select(['id', 'view_count', 'application_end_date', 'created_at'])
+      .execute();
 
     const totalAnnouncements = allAnnouncements.length;
     const totalViews = allAnnouncements.reduce((sum, a) => sum + (a.view_count || 0), 0);
@@ -34,11 +33,10 @@ export async function GET(req) {
     const overdueCount = overdueAnnouncements.length;
 
     // 3. Views Chart Data (Daily)
-    const { data: viewsData, error: viewsError } = await supabaseServer
-        .from('announcement_views')
-        .select('viewed_at');
-
-    if (viewsError) throw viewsError;
+    const viewsData = await db
+        .selectFrom('announcement_views')
+        .select('viewed_at')
+        .execute();
 
     const dailyStats = {};
     

@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import nodemailer from 'nodemailer';
 import { randomInt } from 'crypto';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt, upsert } from '@/lib/db';
 import { verifyUserAuth, checkRateLimit, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 import { deriveStudentIdFromEmail, isStudentIdFormat } from '@/lib/studentId';
 import { renderEmailShell } from '@/lib/emailTemplate';
@@ -38,19 +38,19 @@ export async function POST(request) {
             const idLabel = isStudentIdFormat(studentId) ? '學號' : '校內帳號';
 
             // 同一識別碼不得被兩個帳號綁定
-            const { data: taken } = await supabaseServer
-                .from('profiles').select('id').eq('student_id', studentId).neq('id', userId).maybeSingle();
+            const { data: taken } = await attempt(db
+                .selectFrom('profiles').select('id').where('student_id', '=', studentId).where('id', '<>', userId).executeTakeFirst());
             if (taken) {
                 return NextResponse.json({ error: `此${idLabel}已被其他帳號綁定，若有疑問請聯繫平台維護團隊` }, { status: 409 });
             }
 
             const verifyCode = String(randomInt(100000, 1000000));
-            const { error: upsertErr } = await supabaseServer.from('school_email_codes').upsert({
+            const { error: upsertErr } = await attempt(upsert('school_email_codes', {
                 user_id: userId,
                 email: normalized,
                 code: verifyCode,
                 expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-            }, { onConflict: 'user_id' });
+            }, 'user_id').execute());
             if (upsertErr) {
                 return NextResponse.json({ error: '驗證碼建立失敗，請確認資料庫 migration 已套用' }, { status: 500 });
             }
@@ -86,8 +86,8 @@ export async function POST(request) {
             if (!/^\d{6}$/.test(normalized)) {
                 return NextResponse.json({ error: '驗證碼格式錯誤（6 位數字）' }, { status: 400 });
             }
-            const { data: row } = await supabaseServer
-                .from('school_email_codes').select('email, code, expires_at').eq('user_id', userId).maybeSingle();
+            const { data: row } = await attempt(db
+                .selectFrom('school_email_codes').select(['email', 'code', 'expires_at']).where('user_id', '=', userId).executeTakeFirst());
             if (!row || row.code !== normalized || new Date(row.expires_at) < new Date()) {
                 return NextResponse.json({ error: '驗證碼錯誤或已過期，請重新寄送' }, { status: 400 });
             }
@@ -97,17 +97,16 @@ export async function POST(request) {
             // 原本以自備金鑰註冊的校外帳號，若尚未登記金鑰就完成校信箱驗證 → 轉為彰師大學生帳號
             // （已登記金鑰者維持 external，繼續用自己的金鑰與額度）
             try {
-                const { data: current } = await supabaseServer
-                    .from('profiles').select('account_type, gemini_key_storage').eq('id', userId).maybeSingle();
+                const current = await db
+                    .selectFrom('profiles').select(['account_type', 'gemini_key_storage']).where('id', '=', userId).executeTakeFirst();
                 if (current && current.account_type === 'external' && !current.gemini_key_storage) {
                     patch.account_type = 'ncue';
                 }
             } catch { /* 欄位未建立（migration 未套用）時略過 */ }
 
-            const { error: updateErr } = await supabaseServer
-                .from('profiles').update(patch).eq('id', userId);
-            if (updateErr) throw updateErr;
-            await supabaseServer.from('school_email_codes').delete().eq('user_id', userId);
+            await db.updateTable('profiles').set(patch).where('id', '=', userId).execute();
+            // 驗證碼刪除失敗不影響綁定結果（同原本忽略錯誤）
+            await attempt(db.deleteFrom('school_email_codes').where('user_id', '=', userId).execute());
 
             logSuccessAction('SCHOOL_EMAIL_VERIFIED', '/api/verify-school-email', { userId, studentId });
             return NextResponse.json({

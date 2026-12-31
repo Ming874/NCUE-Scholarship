@@ -7,17 +7,21 @@
  *   左下：彰師生輔組        https://stuaffweb.ncue.edu.tw
  *   右下：帳號綁定（傳送「帳號綁定」訊息，觸發驗證碼流程）
  *
- * 憑證：優先讀取 system_settings.LINE_CHANNEL_ACCESS_TOKEN（後台「LINE 管理」設定），
- *       其次讀取 .env.local。
+ * 憑證：優先讀取 system_settings.LINE_CHANNEL_ACCESS_TOKEN（後台「LINE 管理」設定，需 DATABASE_URL），
+ *       其次讀取 .env.local / 環境變數。
  *
  * 執行：node scripts/setup-line-richmenu.js
  *       （會先移除既有的 Rich Menu，再建立並設為預設）
+ *   資料庫只在 docker 網路 supabase_default 上可連線，要讀 DB 設定值時於 repo 根目錄：
+ *     docker run --rm --network supabase_default --env-file "$APP/app.env" \
+ *       -v "$PWD":/repo -w /repo/apps/web node:24-bookworm-slim node scripts/setup-line-richmenu.js
+ *   （$APP 為部署目錄，見 deploy/README.md；其他注意事項見 scripts/_db.cjs 開頭）
  */
 
 const path = require('path');
 const fs = require('fs');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env.local') });
-const { createClient } = require('@supabase/supabase-js');
+const { db } = require('./_db.cjs');
 
 const IMAGE_PATH = path.resolve(__dirname, '../public/line/richmenu.png');
 
@@ -40,9 +44,8 @@ const RICH_MENU = {
 async function getAccessToken() {
     // 1. DB（後台 LINE 管理分頁設定值）
     try {
-        if (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
-            const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
-            const { data } = await supabase.from('system_settings').select('value').eq('key', 'LINE_CHANNEL_ACCESS_TOKEN').maybeSingle();
+        if (process.env.DATABASE_URL) {
+            const data = await db.selectFrom('system_settings').select('value').where('key', '=', 'LINE_CHANNEL_ACCESS_TOKEN').executeTakeFirst();
             if (data?.value) return data.value;
         }
     } catch (e) { /* fall through */ }

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, checkRateLimit, handleApiError, logSuccessAction } from '@/lib/apiMiddleware';
 
 export async function GET(request) {
@@ -37,24 +38,31 @@ export async function GET(request) {
 
     // 3. 嘗試從 admin_profiles_view 查詢 (支援 Email 搜尋)
     try {
-        let viewQuery = supabase.from('admin_profiles_view').select('*', { count: 'exact' });
+        let viewQuery = db.selectFrom('admin_profiles_view');
 
-        // PostgREST 篩選字串注入防護：移除 , ( ) 等語法字元
+        // 移除 % _ , ( ) 等字元（沿用原 PostgREST 版的搜尋語意，也避免使用者輸入被當成萬用字元）
         const safeSearch = String(search || '').replace(/[%_,()*\\"]/g, ' ').trim();
         if (safeSearch) {
-            viewQuery = viewQuery.or(`username.ilike.%${safeSearch}%,student_id.ilike.%${safeSearch}%,email.ilike.%${safeSearch}%`);
+            viewQuery = viewQuery.where(eb => eb.or([
+                eb('username', 'ilike', `%${safeSearch}%`),
+                eb('student_id', 'ilike', `%${safeSearch}%`),
+                eb('email', 'ilike', `%${safeSearch}%`),
+            ]));
         }
 
         if (role) {
-            viewQuery = viewQuery.eq('role', role);
+            viewQuery = viewQuery.where('role', '=', role);
         }
 
-        viewQuery = viewQuery.order('created_at', { ascending: false }).range(from, to);
-
-        const { data, error, count } = await viewQuery;
+        // 資料列與總筆數（同一組篩選條件）並行查詢
+        const { data, error } = await attempt(Promise.all([
+            viewQuery.selectAll().orderBy('created_at', 'desc').offset(from).limit(to - from + 1).execute(),
+            viewQuery.select(eb => eb.fn.countAll().as('count')).executeTakeFirstOrThrow(),
+        ]));
 
         if (!error) {
-            usersData = data.map(user => ({
+            const [rows, { count }] = data;
+            usersData = rows.map(user => ({
                 ...user,
                 is_google: user.providers ? user.providers.includes('google') : user.provider === 'google'
             }));
@@ -72,26 +80,31 @@ export async function GET(request) {
 
     // 4. Fallback: 如果 View 查詢失敗，使用原有的 profiles 表查詢
     if (!usingView) {
-        let query = supabase.from('profiles').select('*', { count: 'exact' });
+        let query = db.selectFrom('profiles');
 
         const safeSearch = String(search || '').replace(/[%_,()*\\"]/g, ' ').trim();
         if (safeSearch) {
             // Fallback 模式不支援 Email 搜尋
-            query = query.or(`username.ilike.%${safeSearch}%,student_id.ilike.%${safeSearch}%`);
+            query = query.where(eb => eb.or([
+                eb('username', 'ilike', `%${safeSearch}%`),
+                eb('student_id', 'ilike', `%${safeSearch}%`),
+            ]));
         }
 
         if (role) {
-            query = query.eq('role', role);
+            query = query.where('role', '=', role);
         }
-        
-        query = query.order('created_at', { ascending: false }).range(from, to);
 
-        const { data: profiles, error, count } = await query;
+        const { data: result, error } = await attempt(Promise.all([
+            query.selectAll().orderBy('created_at', 'desc').offset(from).limit(to - from + 1).execute(),
+            query.select(eb => eb.fn.countAll().as('count')).executeTakeFirstOrThrow(),
+        ]));
 
         if (error) {
             console.error('Error fetching users from profiles:', error);
             throw new Error('獲取用戶資料失敗');
         }
+        const [profiles, { count }] = result;
 
         // 獲取對應的電子信箱資料 (僅針對當前頁面的 User ID)
         const userIds = profiles.map(p => p.id);
@@ -122,9 +135,13 @@ export async function GET(request) {
     }
 
     // 5. 獲取統計數據
+    // 查詢失敗時以 0 計（同原本 count 為 null 的處理）
+    const countRole = (r) => attempt(
+        db.selectFrom('profiles').select(eb => eb.fn.countAll().as('count')).where('role', '=', r).executeTakeFirstOrThrow()
+    ).then(({ data }) => ({ count: data?.count ?? null }));
     const [adminCountRes, userCountRes] = await Promise.all([
-        supabase.from('profiles').select('*', { count: 'exact', head: true }).eq('role', 'admin'),
-        supabase.from('profiles').select('*', { count: 'exact', head: true }).eq('role', 'user')
+        countRole('admin'),
+        countRole('user')
     ]);
 
     // 6. 格式化輸出

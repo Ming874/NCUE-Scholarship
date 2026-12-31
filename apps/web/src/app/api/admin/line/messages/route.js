@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { promises as fs } from 'fs';
 import path from 'path';
-import { supabaseServer } from '@/lib/supabase/server';
+import { db, attempt } from '@/lib/db';
 import { verifyUserAuth, handleApiError } from '@/lib/apiMiddleware';
 import { sanitizeLineUserId } from '@/lib/line';
 
@@ -23,23 +23,25 @@ export async function GET(request) {
 
         if (!userId) return NextResponse.json({ error: '缺少 userId' }, { status: 400 });
 
-        const { data: messages, error } = await supabaseServer
-            .from('line_messages')
-            .select('id, role, message_type, content, created_at, is_read')
-            .eq('line_user_id', userId)
-            .order('created_at', { ascending: true })
-            .limit(limit);
+        const messages = await db
+            .selectFrom('line_messages')
+            .select(['id', 'role', 'message_type', 'content', 'created_at', 'is_read'])
+            .where('line_user_id', '=', userId)
+            .orderBy('created_at', 'asc')
+            .limit(limit)
+            .execute();
 
-        if (error) throw error;
+        // 標記為已讀（失敗不影響回傳對話紀錄）
+        const { error: readError } = await attempt(
+            db.updateTable('line_messages')
+                .set({ is_read: true })
+                .where('line_user_id', '=', userId)
+                .where('is_read', '=', false)
+                .execute(),
+        );
+        if (readError) console.warn('[LINE] Mark as read failed:', readError.message);
 
-        // 標記為已讀
-        await supabaseServer
-            .from('line_messages')
-            .update({ is_read: true })
-            .eq('line_user_id', userId)
-            .eq('is_read', false);
-
-        return NextResponse.json({ success: true, messages: messages || [] });
+        return NextResponse.json({ success: true, messages });
     } catch (error) {
         return handleApiError(error, '/api/admin/line/messages');
     }
@@ -64,12 +66,8 @@ export async function DELETE(request) {
         }
 
         // 2. 刪除對話紀錄
-        const { error } = await supabaseServer
-            .from('line_messages')
-            .delete()
-            .eq('line_user_id', userId);
+        await db.deleteFrom('line_messages').where('line_user_id', '=', userId).execute();
 
-        if (error) throw error;
         return NextResponse.json({ success: true });
     } catch (error) {
         return handleApiError(error, '/api/admin/line/messages');
