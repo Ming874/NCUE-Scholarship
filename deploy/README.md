@@ -47,11 +47,6 @@ VM 10.21.44.243（只有對外連線，GitHub 不需要連進來）
 
    若想維持 Private：在 VM 上執行 `docker login ghcr.io`，使用只有 `read:packages` 權限的 fine-grained token。
 
-3. **Code security → Code scanning → CodeQL → Default setup**：點一下就啟用，不需要 workflow 檔。
-
-4. **SonarQube Cloud**（公開 repo 免費）：用 GitHub 登入 sonarcloud.io → Import `Ming874/NCUE-Scholarship` → 選 **Automatic Analysis**。掃描範圍設定在根目錄的 `.sonarcloud.properties`。
-   - 不建議在這台 VM 自架 SonarQube：Community Build 要 2–4 GB RAM 和 Elasticsearch，而且沒有 PR 分析，這台 VM 之後還要跑第二個服務。
-
 ### VM（只需做一次）
 
 ```bash
