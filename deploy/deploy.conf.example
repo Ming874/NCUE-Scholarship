@@ -1,0 +1,15 @@
+# 複製為 deploy.conf（與 ncue-deploy.sh、compose.yml 放在同一目錄），權限 600
+IMAGE_REPO=ghcr.io/ming874/ncue-scholarship-web
+CHANNEL=main
+
+# 公告附件與 LINE 圖片的實體目錄（掛載到容器的 public/storage）
+# 切換初期沿用舊位置即可，不必搬檔：
+STORAGE_DIR=/var/www/html/NCUE-Scholarship/apps/web/public/storage
+# 目錄重整後：
+# STORAGE_DIR=/srv/apps/ncue-scholarship/storage
+
+# 主機上對應的連接埠（nginx upstream nextjs 指向 127.0.0.1:3000）
+WEB_PORT=3000
+
+# 部署成功／失敗通知（可留空）
+DISCORD_WEBHOOK_URL=

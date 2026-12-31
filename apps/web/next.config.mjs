@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'node:url';
+
 /** @type {import('next').NextConfig} */
 const SECURITY_HEADERS = [
     // 防點擊劫持：只允許本站把頁面嵌入 iframe
@@ -11,6 +13,11 @@ const SECURITY_HEADERS = [
 
 const nextConfig = {
     poweredByHeader: false,
+
+    // 容器映像使用 standalone 輸出（只含執行所需檔案）；PM2 的 next start 流程不設此變數，維持原樣
+    ...(process.env.NEXT_OUTPUT_STANDALONE === '1' ? { output: 'standalone' } : {}),
+    // monorepo：追蹤相依時以 repo 根目錄為基準，@ncue/core 等 workspace 套件才會被打包進去
+    outputFileTracingRoot: fileURLToPath(new URL('../../', import.meta.url)),
 
     // 允許開發時外部網域存取
     allowedDevOrigins: [

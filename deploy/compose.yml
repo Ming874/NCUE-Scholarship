@@ -1,0 +1,31 @@
+# 獎學金平台 web 容器。由 ncue-deploy.sh 以 `docker compose -p ncue-scholarship` 管理，
+# IMAGE（含 digest）與 STORAGE_DIR 由部署腳本從 deploy.conf / .state 帶入，請勿手動寫死。
+name: ncue-scholarship
+
+services:
+  web:
+    image: ${IMAGE:?IMAGE 由 ncue-deploy.sh 帶入}
+    container_name: ncue-scholarship-web
+    restart: unless-stopped
+    init: true
+    env_file: app.env
+    environment:
+      # 容器內的 localhost 不是主機：改經 supabase 的 docker 網路直連 Kong（Kong 之後可只綁 127.0.0.1）
+      SUPABASE_URL: http://kong:8000
+    ports:
+      # 只對本機開放，由主機 nginx（upstream nextjs）轉入；拿掉第二層 nginx 時改綁內網 IP，見 deploy/README.md
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    volumes:
+      # 公告附件與 LINE 圖片（程式以 cwd/public/storage 讀寫）
+      - ${STORAGE_DIR:?STORAGE_DIR 未設定}:/app/apps/web/public/storage
+    networks: [default, supabase]
+    stop_grace_period: 20s
+    mem_limit: 1536m
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+networks:
+  supabase:
+    external: true
+    name: supabase_default
