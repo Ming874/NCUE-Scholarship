@@ -63,22 +63,29 @@ cp deploy/deploy.conf.example "$APP/deploy.conf" && chmod 600 "$APP/deploy.conf"
 python3 deploy/make-app-env.py /var/www/html/NCUE-Scholarship/.env.local "$APP/app.env"
 ```
 
-## 從 PM2 切換到容器（約 10 秒中斷）
+## 從 PM2 切換到容器（自動，約 10 秒中斷）
+
+`deploy.conf` 設了 `PM2_APP` 時，第一次自動部署會自己完成切換：
+
+1. 停止 PM2 程序，釋出 3000 埠
+2. 啟動容器，等到 healthy
+3. 打 `SMOKE_PATHS` 的頁面確認回 200（`/` 會讀資料庫）
+4. 通過 → `pm2 delete` + `pm2 save`（重開機後 PM2 不會再搶埠，容器由 docker 自動啟動）
+   失敗 → 移除容器、`pm2 restart`，網站回到原本的 PM2，並記錄壞版本、送出 Discord 通知
+
+因此 VM 端只要裝好部署代理並加入 cron，之後合併到 main 就會自動切換：
 
 ```bash
-docker pull ghcr.io/ming874/ncue-scholarship-web:main     # 1. 確認映像已發佈
-pm2 stop ncue-scholarship                                  # 2. 釋出 3000 埠
-"$APP/ncue-deploy.sh"                                       # 3. 部署，等到 Healthy
-curl -s localhost:3000/api/health                          # 4. 驗證：首頁、登入、LINE 回覆、上傳附件
-pm2 delete ncue-scholarship && pm2 save                    # 5. 避免重開機後 PM2 又搶 3000 埠
-( crontab -l 2>/dev/null; echo "* * * * * $APP/ncue-deploy.sh >> $APP/deploy.log 2>&1" ) | crontab -   # 6.
+( crontab -l 2>/dev/null; echo "* * * * * $APP/ncue-deploy.sh >> $APP/deploy.log 2>&1" ) | crontab -
 ```
 
-**切回 PM2：**
+映像還沒發佈、或 GHCR 套件仍是私有時，代理每分鐘重試一次，`deploy.log` 每小時只記一行。
 
-1. 先從 crontab 移除上面那一行。
-2. 執行 `"$APP/ncue-deploy.sh" stop`。
-3. 執行 `cd /var/www/html/NCUE-Scholarship && pm2 start npm --name ncue-scholarship -- run start && pm2 save`。
+**手動切回 PM2：**
+
+1. 從 crontab 移除上面那一行
+2. 執行 `"$APP/ncue-deploy.sh" stop`
+3. 執行 `cd /var/www/html/NCUE-Scholarship && pm2 start npm --name ncue-scholarship -- run start && pm2 save`
 
 nginx 不用動：upstream 一直都是 `127.0.0.1:3000`。
 

@@ -19,6 +19,9 @@ source "$APP_DIR/deploy.conf"
 : "${IMAGE_REPO:?deploy.conf 缺少 IMAGE_REPO}" "${STORAGE_DIR:?deploy.conf 缺少 STORAGE_DIR}"
 CHANNEL="${CHANNEL:-main}"
 WEB_PORT="${WEB_PORT:-3000}"
+SMOKE_PATHS="${SMOKE_PATHS:-/api/health /}"
+# cron 的 PATH 沒有 nvm：pm2 與它需要的 node 都在 PM2_BIN 同一個目錄
+[ -n "${PM2_BIN:-}" ] && PATH="$(dirname "$PM2_BIN"):$PATH"
 
 STATE_DIR="$APP_DIR/.state"
 mkdir -p "$STATE_DIR"
@@ -39,19 +42,47 @@ compose() {
 		docker compose -f "$APP_DIR/compose.yml" -p ncue-scholarship "${@:2}"
 }
 
+# 容器 healthy 之後再打幾個真實頁面：/ 會讀資料庫，可抓到環境變數或網路設定錯誤
+smoke_ok() {
+	local p code
+	for p in $SMOKE_PATHS; do
+		code="$(curl -s -o /dev/null -m 15 -w '%{http_code}' "http://127.0.0.1:${WEB_PORT}${p}" || true)"
+		if [ "$code" != 200 ]; then
+			log "冒煙測試失敗：$p → ${code:-無回應}"
+			return 1
+		fi
+	done
+}
+
+pm2_online() {
+	[ -n "${PM2_APP:-}" ] && command -v pm2 >/dev/null || return 1
+	pm2 jlist 2>/dev/null | python3 -c 'import json,sys; n=sys.argv[1]; sys.exit(0 if any(p["name"] == n and p["pm2_env"]["status"] == "online" for p in json.load(sys.stdin)) else 1)' "$PM2_APP"
+}
+
 revision_of() {
 	docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$1" 2>/dev/null | cut -c1-7
 }
 
-# 切換到指定映像；健康檢查失敗就回到原本的版本
+# 切換到指定映像；健康檢查失敗就回到原本的版本（第一次切換則回到 PM2）
 switch_to() {
-	local target="$1" reason="$2" current version
+	local target="$1" reason="$2" current version from_pm2=0
 	current="$(state current)"
 	version="$(revision_of "$target")"
 	log "部署 ${version:-?}（$reason）：$target"
-	if compose "$target" up -d --wait --wait-timeout 120 web; then
+	if [ -z "$current" ] && pm2_online; then
+		log "首次切換：先停止 PM2 程序 $PM2_APP 以釋出 ${WEB_PORT} 埠"
+		pm2 stop "$PM2_APP" >/dev/null
+		from_pm2=1
+	fi
+
+	if compose "$target" up -d --wait --wait-timeout 120 web && smoke_ok; then
 		[ -n "$current" ] && [ "$current" != "$target" ] && echo "$current" > "$STATE_DIR/previous"
 		echo "$target" > "$STATE_DIR/current"
+		if [ "$from_pm2" = 1 ]; then
+			# 移除並存檔，重開機後 PM2 才不會又搶 3000 埠（容器由 docker 的 restart 政策負責開機啟動）
+			pm2 delete "$PM2_APP" >/dev/null && pm2 save >/dev/null
+			log "已從 PM2 切換到容器，PM2 程序已移除"
+		fi
 		log "完成 ${version:-?}"
 		notify "✅ 獎學金平台已部署 \`${version:-?}\`（$reason）"
 		docker image prune -f >/dev/null 2>&1 || true
@@ -61,7 +92,16 @@ switch_to() {
 	log "健康檢查失敗 ${version:-?}，最近日誌："
 	compose "$target" logs --tail 40 web || true
 	echo "$target" > "$STATE_DIR/bad"
-	if [ -n "$current" ] && compose "$current" up -d --wait --wait-timeout 120 web; then
+	if [ "$from_pm2" = 1 ]; then
+		compose "$target" down >/dev/null 2>&1 || true
+		if pm2 restart "$PM2_APP" >/dev/null; then
+			log "已切回 PM2"
+			notify "❌ 獎學金平台 \`${version:-?}\` 容器健康檢查失敗，已切回原本的 PM2"
+		else
+			log "PM2 也無法啟動，服務中斷"
+			notify "🚨 獎學金平台 \`${version:-?}\` 部署失敗且 PM2 無法啟動，請立即處理"
+		fi
+	elif [ -n "$current" ] && compose "$current" up -d --wait --wait-timeout 120 web && smoke_ok; then
 		log "已回滾到 $(revision_of "$current")"
 		notify "❌ 獎學金平台 \`${version:-?}\` 健康檢查失敗，已自動回滾到 \`$(revision_of "$current")\`"
 	else
@@ -95,9 +135,15 @@ case "${1:-deploy}" in
 	deploy)
 		# 映像未變時 docker pull 只比對 manifest，不會重新下載；網路暫時失敗就等下一分鐘
 		if ! docker pull -q "$IMAGE_REPO:$CHANNEL" >/dev/null 2>&1; then
-			log "無法拉取 $IMAGE_REPO:$CHANNEL（下一分鐘重試）"
+			# 映像尚未發佈、或 GHCR 套件仍是私有時每分鐘都會失敗：每小時記一次就好
+			last="$(stat -c %Y "$STATE_DIR/pull-failed" 2>/dev/null || echo 0)"
+			if [ $(( $(date +%s) - last )) -ge 3600 ]; then
+				log "無法拉取 $IMAGE_REPO:$CHANNEL（尚未發佈或套件非公開；每分鐘重試，此訊息每小時一次）"
+				touch "$STATE_DIR/pull-failed"
+			fi
 			exit 0
 		fi
+		rm -f "$STATE_DIR/pull-failed"
 		latest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE_REPO:$CHANNEL")"
 		[ "$latest" = "$(state current)" ] && exit 0
 		[ "$latest" = "$(state bad)" ] && exit 0   # 已判定為壞版本，等下一個 commit

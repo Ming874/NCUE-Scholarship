@@ -12,6 +12,8 @@ services:
     environment:
       # 容器內的 localhost 不是主機：改經 supabase 的 docker 網路直連 Kong（Kong 之後可只綁 127.0.0.1）
       SUPABASE_URL: http://kong:8000
+      # 與 VM（原 PM2）相同時區：截止提醒等伺服器端程式用到本地時間（setDate/getDate）
+      TZ: Asia/Taipei
     ports:
       # 只對本機開放，由主機 nginx（upstream nextjs）轉入；拿掉第二層 nginx 時改綁內網 IP，見 deploy/README.md
       - "127.0.0.1:${WEB_PORT:-3000}:3000"
